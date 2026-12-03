@@ -4,6 +4,8 @@
 
 **Realtek RTL9617C (Taurus) 原生 ARM64 电话口（FXS / POTS）驱动、ALSA 标准声卡、LuCI 管理面板与可选复古 56k 拨号入网服务器**
 
+**简体中文** | [English](README_EN.md)
+
 [![License: GPL-2.0](https://img.shields.io/badge/License-GPL--2.0-blue.svg)](LICENSE)
 [![Target: RTL9617C](https://img.shields.io/badge/Target-RTL9617C%20(Taurus)-brightgreen.svg)](https://github.com/crysister/rtl9617c-packages)
 [![PE0 / PE1 Usage: 0%](https://img.shields.io/badge/MIPS%20PE0%2FPE1-0%25%20Occupied%20(Free)-success.svg)](#核心卖点)
