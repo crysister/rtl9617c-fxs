@@ -1,0 +1,13 @@
+{
+	"admin/network/rtl9617c_fxs": {
+		"title": "FXS Telephony & Modem",
+		"order": 58,
+		"action": {
+			"type": "view",
+			"path": "rtl9617c-fxs/dashboard"
+		},
+		"depends": {
+			"acl": [ "luci-app-rtl9617c-fxs" ]
+		}
+	}
+}

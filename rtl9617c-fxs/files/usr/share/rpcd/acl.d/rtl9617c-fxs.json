@@ -1,0 +1,17 @@
+{
+	"rtl9617c-fxs": {
+		"description": "RTL9617C native FXS telephony and optional 56k dial-up backend",
+		"read": {
+			"ubus": {
+				"luci.rtl9617c-fxs": [ "status", "get_log" ]
+			},
+			"uci": [ "rtl9617c_fxs_v90d" ]
+		},
+		"write": {
+			"ubus": {
+				"luci.rtl9617c-fxs": [ "set_hw", "selftest", "v90d_control" ]
+			},
+			"uci": [ "rtl9617c_fxs_v90d" ]
+		}
+	}
+}

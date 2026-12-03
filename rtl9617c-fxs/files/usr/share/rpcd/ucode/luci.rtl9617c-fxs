@@ -1,0 +1,218 @@
+#!/usr/bin/env ucode
+'use strict';
+
+import { open, popen, access, stat } from 'fs';
+import { cursor } from 'uci';
+
+const SYS_DIR = '/sys/class/fxs/fxs0';
+
+function read_text(path) {
+	let f = open(path, 'r');
+	if (!f)
+		return null;
+	let s = f.read('all');
+	f.close();
+	return s != null ? trim(s) : null;
+}
+
+function write_text(path, val) {
+	let f = open(path, 'w');
+	if (!f)
+		return false;
+	f.write(val);
+	f.close();
+	return true;
+}
+
+function parse_stats(raw) {
+	let out = {};
+	if (!raw)
+		return out;
+	for (let tok in split(raw, /\s+/)) {
+		let idx = index(tok, '=');
+		if (idx > 0)
+			out[substr(tok, 0, idx)] = substr(tok, idx + 1);
+	}
+	return out;
+}
+
+function run_cmd(cmd) {
+	let p = popen(cmd, 'r');
+	if (!p)
+		return { ok: false, output: '' };
+	let out = p.read('all') || '';
+	let rc = p.close();
+	return { ok: (rc === 0), code: rc, output: trim(out) };
+}
+
+function check_v90d_running() {
+	let res = run_cmd('pidof fxs-v90d 2>/dev/null');
+	return (res.ok && length(res.output) > 0);
+}
+
+function get_ppp_status() {
+	let res = run_cmd('ip -4 addr show 2>/dev/null | awk \'/^[0-9]+: ppp/{iface=$2; sub(/:$/,"",iface)} iface && /inet /{print iface, $2, $4; iface=""}\'');
+	if (!res.ok || !length(res.output))
+		return { up: false };
+	let parts = split(res.output, /\s+/);
+	return {
+		up: true,
+		iface: parts[0] || 'ppp0',
+		local_ip: parts[1] || '',
+		peer_ip: parts[2] || ''
+	};
+}
+
+function get_v90d_live_json(port) {
+	if (!port || port <= 0)
+		return null;
+	let res = run_cmd(`wget -q -T 1 -O - http://127.0.0.1:${port}/status.json 2>/dev/null`);
+	if (!res.ok || !length(res.output))
+		return null;
+	try {
+		return json(res.output);
+	} catch (e) {
+		return null;
+	}
+}
+
+function read_v90d_cfg() {
+	let u = cursor();
+	let sec = u.get_all('rtl9617c_fxs_v90d', 'main') || {};
+	return {
+		enabled: sec.enabled || '0',
+		dial_tone: sec.dial_tone || 'us_dial',
+		ac_profile: sec.ac_profile || '600r',
+		law: sec.law || 'ulaw',
+		modem_mode: sec.modem_mode || 'v92',
+		quick_connect: sec.quick_connect || '1',
+		tx_dbm0: sec.tx_dbm0 || '-12',
+		local_ip: sec.local_ip || '192.168.1.250',
+		remote_ip: sec.remote_ip || '192.168.1.251',
+		dns_ip: sec.dns_ip || '192.168.1.1',
+		http_port: sec.http_port || '8056',
+		record: sec.record || '1',
+		auto_firewall: sec.auto_firewall || '1',
+		verbose: sec.verbose || '1'
+	};
+}
+
+return {
+	'luci.rtl9617c-fxs': {
+		status: {
+			call: function() {
+				let present = (stat(SYS_DIR) != null);
+				let stats_raw = present ? read_text(SYS_DIR + '/stats') : null;
+				let st = parse_stats(stats_raw);
+				let v90d_installed = (access('/usr/bin/fxs-v90d', 'x') === true);
+				let v90d_running = v90d_installed ? check_v90d_running() : false;
+				let cfg = v90d_installed ? read_v90d_cfg() : null;
+				let port = cfg ? int(cfg.http_port || '8056') : 8056;
+				let live = (v90d_running && port > 0) ? get_v90d_live_json(port) : null;
+				let rec_stat = stat('/tmp/last_call.raw');
+
+				return {
+					present: present,
+					chrdev: (stat('/dev/fxs0') != null),
+					alsa: (st.alsa === '1'),
+					chip: st.chip || '',
+					rcn: st.rcn || '',
+					pcn: st.pcn || '',
+					channels: int(st.ch || '0'),
+					state: st.state || 'absent',
+					hw_state: st.hw_state || '',
+					swctrl: st.swctrl || '',
+					sig: st.sig || '',
+					hook: (st.hook === '1'),
+					hook_events: int(st.hook_events || '0'),
+					ring: (st.ring === '1'),
+					tone: st.tone || 'off',
+					dial_tone: st.dial_tone || 'dial',
+					ac_profile: st.ac || '600r',
+					highpass: (st.hpf === '1'),
+					auto_mode: (st.auto_mode === '1'),
+					loopback: (st.loopback === '1'),
+					rx_frames: int(st.rx_frames || '0'),
+					tx_frames: int(st.tx_frames || '0'),
+					rx_overruns: int(st.rx_overruns || '0'),
+					tx_underruns: int(st.tx_underruns || '0'),
+					faults: int(st.faults || '0'),
+					rx_peak: int(st.rx_peak || '0'),
+					tx_peak: int(st.tx_peak || '0'),
+					v90d: {
+						installed: v90d_installed,
+						running: v90d_running,
+						config: cfg,
+						live: live,
+						ppp: get_ppp_status(),
+						has_recording: (rec_stat != null && rec_stat.size >= 248)
+					}
+				};
+			}
+		},
+		set_hw: {
+			args: {
+				ac_profile: '',
+				highpass: '',
+				dial_tone: '',
+				auto_mode: '',
+				tone: '',
+				ring: '',
+				state: ''
+			},
+			call: function(req) {
+				if (stat(SYS_DIR) == null)
+					return { ok: false, error: 'FXS hardware not present' };
+
+				let a = req.args || {};
+				let ok = true;
+				if (a.ac_profile && index(['600r', 'cn', 'raw'], a.ac_profile) >= 0)
+					ok = write_text(SYS_DIR + '/ac_profile', a.ac_profile) && ok;
+				if (a.highpass && index(['0', '1'], a.highpass) >= 0)
+					ok = write_text(SYS_DIR + '/highpass', a.highpass) && ok;
+				if (a.dial_tone && index(['dial', 'us_dial', 'jp_dial', 'off'], a.dial_tone) >= 0)
+					ok = write_text(SYS_DIR + '/dial_tone', a.dial_tone) && ok;
+				if (a.auto_mode && index(['0', '1'], a.auto_mode) >= 0)
+					ok = write_text(SYS_DIR + '/auto_mode', a.auto_mode) && ok;
+				if (a.tone && index(['off', 'dial', 'us_dial', 'jp_dial', 'busy', 'ringback', 'ced', '1khz'], a.tone) >= 0)
+					ok = write_text(SYS_DIR + '/tone', a.tone) && ok;
+				if (a.ring && index(['0', '1', '2'], a.ring) >= 0)
+					ok = write_text(SYS_DIR + '/ring', a.ring) && ok;
+				if (a.state && index(['disconnect', 'standby', 'active', 'polrev'], a.state) >= 0)
+					ok = write_text(SYS_DIR + '/state', a.state) && ok;
+
+				return { ok: ok };
+			}
+		},
+		selftest: {
+			call: function() {
+				if (stat('/dev/fxs0') == null)
+					return { ok: false, output: '/dev/fxs0 not found' };
+				if (check_v90d_running())
+					return { ok: false, output: 'Stop fxs-v90d before running ZSI loopback self-test' };
+				return run_cmd('/usr/bin/fxs-bridge loopback 2>&1');
+			}
+		},
+		v90d_control: {
+			args: { action: 'restart' },
+			call: function(req) {
+				if (access('/etc/init.d/rtl9617c-fxs-v90d', 'x') !== true)
+					return { ok: false, error: 'rtl9617c-fxs-v90d not installed' };
+				let act = req.args.action || 'restart';
+				if (index(['start', 'stop', 'restart', 'reload'], act) < 0)
+					return { ok: false, error: 'Invalid action' };
+				return run_cmd(`/etc/init.d/rtl9617c-fxs-v90d ${act} 2>&1`);
+			}
+		},
+		get_log: {
+			call: function() {
+				let v90 = run_cmd('tail -n 60 /tmp/fxs-v90d.log 2>/dev/null');
+				let ppp = run_cmd('tail -n 40 /tmp/fxs-pppd.log 2>/dev/null');
+				return {
+					v90d_log: v90.output || '',
+					pppd_log: ppp.output || ''
+				};
+			}
+		}
+	}
+};

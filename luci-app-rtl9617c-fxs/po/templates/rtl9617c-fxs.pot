@@ -1,0 +1,146 @@
+msgid ""
+msgstr "Content-Type: text/plain; charset=UTF-8\n"
+
+msgid "FXS Telephony & Modem"
+msgstr ""
+
+msgid "RTL9617C FXS Telephony & Modem"
+msgstr ""
+
+msgid "Native ARM64 ZSI SLIC management (Le9641/Le9643) with optional retro 56k V.92/V.90 dial-up PPP server"
+msgstr ""
+
+msgid "PE0/PE1 100% Free"
+msgstr ""
+
+msgid "SLIC Codec"
+msgstr ""
+
+msgid "Line State"
+msgstr ""
+
+msgid "PCM Frames"
+msgstr ""
+
+msgid "Audio Interface"
+msgstr ""
+
+msgid "56k Dial-Up"
+msgstr ""
+
+msgid "FXS Hardware & Telephony"
+msgstr ""
+
+msgid "Retro 56k Dial-Up (Optional)"
+msgstr ""
+
+msgid "SLIC Line Configuration (VoIP / Handset / Modem Base)"
+msgstr ""
+
+msgid "AC Impedance Profile"
+msgstr ""
+
+msgid "High-Pass Filter (HPF)"
+msgstr ""
+
+msgid "Default Off-Hook Dial Tone"
+msgstr ""
+
+msgid "Auto Hook State Machine"
+msgstr ""
+
+msgid "Apply Hardware Settings"
+msgstr ""
+
+msgid "Line Diagnostics & Self-Test"
+msgstr ""
+
+msgid "Ring Test (Cadence)"
+msgstr ""
+
+msgid "Stop Ring / Tone"
+msgstr ""
+
+msgid "Play Tone"
+msgstr ""
+
+msgid "ZSI Loopback Self-Test"
+msgstr ""
+
+msgid "56k Dial-Up Live Status & Audio Monitor"
+msgstr ""
+
+msgid "Start Live Audio Monitor"
+msgstr ""
+
+msgid "Stop Monitor"
+msgstr ""
+
+msgid "ATM1 (Auto-Mute After Connect)"
+msgstr ""
+
+msgid "ATM2 (Always On)"
+msgstr ""
+
+msgid "Volume"
+msgstr ""
+
+msgid "Open Standalone Monitor"
+msgstr ""
+
+msgid "Play Latest Recording"
+msgstr ""
+
+msgid "56k Dial-Up PPP Server Configuration"
+msgstr ""
+
+msgid "Enable 56k Dial-Up Server"
+msgstr ""
+
+msgid "V.92 Quick Connect"
+msgstr ""
+
+msgid "Auto-Allow ppp+ in LAN Firewall"
+msgstr ""
+
+msgid "Save Last Call Recording (/tmp/last_call.raw)"
+msgstr ""
+
+msgid "Dial Tone Region"
+msgstr ""
+
+msgid "Maximum Modulation"
+msgstr ""
+
+msgid "G.711 Codec Law"
+msgstr ""
+
+msgid "TX Level (dBm0)"
+msgstr ""
+
+msgid "Router PPP IP (Local)"
+msgstr ""
+
+msgid "Client PPP IP (Remote)"
+msgstr ""
+
+msgid "MS-DNS IP Pushed to Client"
+msgstr ""
+
+msgid "Live Audio Monitor HTTP Port (0=off)"
+msgstr ""
+
+msgid "Save & Apply"
+msgstr ""
+
+msgid "Restart Service"
+msgstr ""
+
+msgid "Stop Service"
+msgstr ""
+
+msgid "Dial-Up & PPPD Logs"
+msgstr ""
+
+msgid "Refresh Logs"
+msgstr ""

@@ -1,0 +1,2136 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/*
+ * Realtek RTL9617C (Taurus) Native ARM64 ZSI FXS/POTS & Modem PCM Driver
+ *
+ * Directly drives Cortina SSP0 + DMA_SSP + PER_SPI (ZSI bridge) and
+ * Microsemi/Microchip miSLIC Tracking Buck-Boost FXS codecs (Le9641PQC,
+ * Le9643ZZ) natively from ARM64 Linux — keeping MIPS PE0/PE1 100% free
+ * for network offload (rtl9617c-pe-offload / WFO).
+ *
+ * Exposes:
+ *   1. /dev/fxs0                 - Raw low-latency 8 kHz S16_LE full-duplex PCM + ioctl
+ *   2. ALSA sound card (hw:0,0)  - Standard 8 kHz S16_LE mono capture/playback (if CONFIG_SND_PCM)
+ *   3. /sys/class/fxs/fxs0/      - Line state, ring cadence, hook, tones, 600R/CN AC profile,
+ *                                  HPF bypass, hardware loopback, real-time stats
+ *   4. LED trigger "fxs0"        - Binds cleanly to LED_FXS gpio-led
+ *
+ * Verified live on Youhua PT1500-H10 (Le9641PQC, RCN=0x08 PCN=0x49, 1-ch ZSI).
+ * Gracefully detects non-FXS boards (e.g. Youhua PT1500-H01) and exits with
+ * -ENODEV without leaving SSP0/DMA running or creating bogus devices.
+ */
+
+#include <linux/module.h>
+#include <linux/kernel.h>
+#include <linux/init.h>
+#include <linux/io.h>
+#include <linux/delay.h>
+#include <linux/dma-mapping.h>
+#include <linux/platform_device.h>
+#include <linux/of.h>
+#include <linux/mutex.h>
+#include <linux/spinlock.h>
+#include <linux/hrtimer.h>
+#include <linux/workqueue.h>
+#include <linux/wait.h>
+#include <linux/poll.h>
+#include <linux/cdev.h>
+#include <linux/device.h>
+#include <linux/fs.h>
+#include <linux/uaccess.h>
+#include <linux/leds.h>
+#include <linux/slab.h>
+#include <linux/ioctl.h>
+
+#if IS_ENABLED(CONFIG_SND_PCM)
+#include <sound/core.h>
+#include <sound/pcm.h>
+#include <sound/memalloc.h>
+#endif
+
+#define DRV_NAME		"rtl9617c-fxs"
+
+/* Taurus (RTL9617C) MMIO high-alias physical addresses (no overlap with DMA_LSO) */
+#define TAURUS_PINCTRL_BASE	0x4f43200f0ULL
+#define TAURUS_PINCTRL_SIZE	0x24
+#define TAURUS_PER_SPI_BASE	0x4f43290d8ULL
+#define TAURUS_PER_SPI_SIZE	0x40
+#define TAURUS_DMA_GLB_SSP_BASE	0x4f7001064ULL
+#define TAURUS_DMA_GLB_SSP_SIZE	0x08
+#define TAURUS_DMA_SSP_BASE	0x4f7001a80ULL
+#define TAURUS_DMA_SSP_SIZE	0x80
+#define TAURUS_SSP0_BASE	0x4f7001b80ULL
+#define TAURUS_SSP0_SIZE	0x80
+
+/* PER_SPI registers */
+#define PER_SPI_CLK		0x00
+#define PER_SPI_CFG		0x04
+#define PER_SPI_MODE		0x08
+#define PER_SPI_CTRL		0x0c
+#define PER_SPI_TX0		0x10
+#define PER_SPI_RX1		0x28
+#define PER_SPI_INT		0x2c
+#define ZSI_SPI_DELAY_US	25
+
+/* DMA_SSP ring parameters: 64 descriptors x 640B = 640ms (10ms / 80 samples per desc) */
+#define SSP_NUM_DESC		64
+#define SSP_LOG2_NUM_DESC	6
+#define SSP_DESC_BYTES		640	/* 80 frames * 4 sub-slots * 2 bytes (128B aligned) */
+#define SSP_FRAME_SAMPLES	80	/* 10ms @ 8000 Hz */
+#define SSP_SUBSLOTS		4	/* 0x003c003c = 4 x 16-bit slots */
+#define SSP_TX_AHEAD		3	/* 30ms playback cushion (zero underrun) */
+#define PCM_TIMER_NS		(2 * NSEC_PER_MSEC)	/* 2ms low-jitter ring service */
+#define POLL_WORK_MS		20	/* 20ms hook / cadence / fault watchdog */
+
+/* Userspace audio FIFO (in 16-bit mono samples, power-of-2) */
+#define PCM_FIFO_SAMPLES	8192	/* 1024ms @ 8 kHz */
+#define PCM_FIFO_MASK		(PCM_FIFO_SAMPLES - 1)
+
+/* VP886 / Le964x SPI register commands (even=WR, odd=RD) */
+#define VP886_R_HWRESET		0x04
+#define VP886_R_NOOP		0x06
+#define VP886_R_TXSLOT_WR	0x40
+#define VP886_R_TXSLOT_RD	0x41
+#define VP886_R_RXSLOT_WR	0x42
+#define VP886_R_RXSLOT_RD	0x43
+#define VP886_R_CLKSLOTS_WR	0x44
+#define VP886_R_CLKSLOTS_RD	0x45
+#define VP886_R_DEVCFG_WR	0x46
+#define VP886_R_DEVCFG_RD	0x47
+#define VP886_R_EC_WR		0x4a
+#define VP886_R_EC_RD		0x4b
+#define VP886_R_SIGREG_NO_UL_RD	0x4d
+#define VP886_R_SIGREG_RD	0x4f
+#define VP886_R_VPGAIN_WR	0x50
+#define VP886_R_STATE_WR	0x56
+#define VP886_R_STATE_RD	0x57
+#define VP886_R_DEVMODE_WR	0x5e
+#define VP886_R_DEVMODE_RD	0x5f
+#define VP886_R_OPFUNC_WR	0x60
+#define VP886_R_OPFUNC_RD	0x61
+#define VP886_R_SSCFG_WR	0x68
+#define VP886_R_OPCOND_WR	0x70
+#define VP886_R_OPCOND_RD	0x71
+#define VP886_R_RCNPCN_RD	0x73
+#define VP886_R_GX_WR		0x80
+#define VP886_R_GR_WR		0x82
+#define VP886_R_BFIR_WR		0x86
+#define VP886_R_XFILT_WR	0x88
+#define VP886_R_RFILT_WR	0x8a
+#define VP886_R_BIIR_WR		0x96
+#define VP886_R_ZFIR_WR		0x98
+#define VP886_R_ZIIR_WR		0x9a
+#define VP886_R_RINGGEN_WR	0xc0
+#define VP886_R_LOOPSUP_WR	0xc2
+#define VP886_R_LOOPSUP_RD	0xc3
+#define VP886_R_DCFEED_WR	0xc6
+#define VP886_R_DCFEED_RD	0xc7
+#define VP886_R_DISN_WR		0xca
+#define VP886_R_SWPARAM_WR	0xe4
+#define VP886_R_SWPARAM_RD	0xe5
+#define VP886_R_SWCTRL_WR	0xe6
+#define VP886_R_SWCTRL_RD	0xe7
+#define VP886_R_ICR4_WR		0xf4
+#define VP886_R_SWTIMING_WR	0xf6
+
+/* VP886_R_SIGREG_NO_UL_RD (0x4d) bit masks */
+#define VP886_SIG0_CFAIL	0x80
+#define VP886_SIG0_OCALM	0x40
+#define VP886_SIG0_TEMPA	0x20
+#define VP886_SIG0_GNK		0x02
+#define VP886_SIG0_HOOK		0x01
+#define VP886_SIG2_OVALM	0x40
+#define VP886_SIG2_CPUVLO	0x20
+
+/* VP886_R_STATE (0x56/0x57) values */
+#define VP886_STATE_DISCONNECT	0x00
+#define VP886_STATE_ACTIVE	0x03
+#define VP886_STATE_STANDBY	0x04	/* VP886 IDLE: ~48V Tip-Ring battery + hook detect */
+#define VP886_STATE_RINGING	0x07	/* Balanced 25 Hz ringing */
+#define VP886_STATE_SHUTDOWN	0x0f
+#define VP886_STATE_POLREV	0x10
+#define VP886_STATE_CODEC	0x20
+
+/* VP886_R_OPFUNC values */
+#define VP886_OPFUNC_LINEAR	0x80
+#define VP886_OPFUNC_ALL_FILT	0x3f
+
+/* VP886_R_OPCOND values */
+#define VP886_OPCOND_NORMAL	0x00
+#define VP886_OPCOND_LOOPBACK	0x04
+#define VP886_OPCOND_HPF_DIS	0x20
+
+/* Userspace ioctls for /dev/fxs0 */
+#define FXS_IOC_MAGIC		'F'
+#define FXS_IOC_GET_HOOK	_IOR(FXS_IOC_MAGIC, 1, int)
+#define FXS_IOC_SET_STATE	_IOW(FXS_IOC_MAGIC, 2, int)
+#define FXS_IOC_SET_RING	_IOW(FXS_IOC_MAGIC, 3, int)
+#define FXS_IOC_SET_TONE	_IOW(FXS_IOC_MAGIC, 4, int)
+#define FXS_IOC_SET_LOOPBACK	_IOW(FXS_IOC_MAGIC, 5, int)
+#define FXS_IOC_SET_AC_PROFILE	_IOW(FXS_IOC_MAGIC, 6, int)
+
+enum fxs_line_state {
+	FXS_ST_DISCONNECT = 0,
+	FXS_ST_STANDBY    = 1,
+	FXS_ST_ACTIVE     = 2,
+	FXS_ST_POLREV     = 3,
+	FXS_ST_RING       = 4,
+};
+
+enum fxs_ac_profile {
+	FXS_AC_600R = 0,	/* 600-ohm flat (optimal for 56k/V.34/V.90 modems) */
+	FXS_AC_CN   = 1,	/* China PSTN 200+680||100nF voice impedance */
+	FXS_AC_RAW  = 2,	/* AC DSP filters bypassed (calibration/debug) */
+};
+
+enum fxs_tone_mode {
+	FXS_TONE_OFF      = 0,
+	FXS_TONE_DIAL     = 1,	/* 450 Hz continuous (China PSTN) */
+	FXS_TONE_US_DIAL  = 2,	/* 350+440 Hz dual-tone (US/Dreamcast/USR modems) */
+	FXS_TONE_JP_DIAL  = 3,	/* 400 Hz continuous (Japan NTT) */
+	FXS_TONE_BUSY     = 4,	/* 450 Hz 350ms ON / 350ms OFF */
+	FXS_TONE_RINGBACK = 5,	/* 450 Hz 1000ms ON / 4000ms OFF */
+	FXS_TONE_CED      = 6,	/* 2100 Hz ITU-T V.25 modem answer tone */
+	FXS_TONE_1KHZ     = 7,	/* 1000 Hz continuous calibration tone */
+};
+
+enum fxs_ring_mode {
+	FXS_RING_OFF      = 0,
+	FXS_RING_CADENCE  = 1,	/* China PSTN: 1000ms ON / 4000ms OFF, auto ring-trip */
+	FXS_RING_CONT     = 2,	/* Continuous ring, auto ring-trip */
+};
+
+struct ssp_dma_desc {
+	u32 buf_addr;
+	u32 ctrl;
+};
+
+struct pcm_fifo {
+	s16 buf[PCM_FIFO_SAMPLES];
+	u32 head;
+	u32 tail;
+};
+
+struct rtl9617c_fxs {
+	struct device *dev;
+	struct cdev cdev;
+	dev_t devt;
+	struct device *chrdev;
+
+	void __iomem *pinctrl;
+	void __iomem *spi;
+	void __iomem *dma_glb;
+	void __iomem *dma_ssp;
+	void __iomem *ssp0;
+
+	u32 saved_mux1;
+	u32 saved_gpio2;
+
+	/* Coherent DMA rings */
+	struct ssp_dma_desc *tx_desc;
+	struct ssp_dma_desc *rx_desc;
+	dma_addr_t tx_desc_dma;
+	dma_addr_t rx_desc_dma;
+	u16 *tx_buf;
+	u16 *rx_buf;
+	dma_addr_t tx_buf_dma;
+	dma_addr_t rx_buf_dma;
+
+	u32 sw_rx_rp;
+	u32 sw_tx_wp;
+	bool dma_running;
+
+	/* SLIC identity */
+	u8 rcn;
+	u8 pcn;
+	u8 num_ch;
+	const char *chip_name;
+
+	/* Control state (protected by spi_lock) */
+	struct mutex spi_lock;
+	enum fxs_line_state line_state;
+	enum fxs_ac_profile ac_profile;
+	enum fxs_ring_mode ring_mode;
+	enum fxs_tone_mode default_dial_tone;
+	bool highpass;
+	bool ring_phase_on;
+	unsigned long ring_phase_jiffies;
+	bool hook_off;
+	bool auto_mode;
+	bool loopback;
+	u8 last_hw_state;
+	u8 last_swctrl;
+	u8 last_sig[4];
+
+	/* Audio FIFO & tone state (protected by pcm_lock) */
+	spinlock_t pcm_lock;
+	struct pcm_fifo rx_fifo;
+	struct pcm_fifo tx_fifo;
+	wait_queue_head_t rx_wq;
+	wait_queue_head_t tx_wq;
+	atomic_t open_count;
+	enum fxs_tone_mode tone_mode;
+	u32 tone_phase1;
+	u32 tone_phase2;
+	u32 tone_sample_cnt;
+
+#if IS_ENABLED(CONFIG_SND_PCM)
+	/* Optional ALSA sound card (hw:0,0 — 8 kHz S16_LE mono full-duplex) */
+	struct snd_card *card;
+	struct snd_pcm *pcm;
+	spinlock_t alsa_lock;
+	struct snd_pcm_substream *alsa_tx_sub;
+	struct snd_pcm_substream *alsa_rx_sub;
+	u32 alsa_tx_running;
+	u32 alsa_rx_running;
+	u32 alsa_tx_pos;	/* frames in runtime buffer */
+	u32 alsa_rx_pos;
+	u32 alsa_tx_period_acc;
+	u32 alsa_rx_period_acc;
+#endif
+
+	/* Diagnostics */
+	u64 rx_frames;
+	u64 tx_frames;
+	u64 rx_overruns;
+	u64 tx_underruns;
+	u32 hook_events;
+	u32 faults;
+	u16 rx_peak;
+	u16 tx_peak;
+
+	/* Periodic engines */
+	struct hrtimer pcm_timer;
+	struct delayed_work poll_work;
+	bool stopping;
+
+	/* LED trigger ("fxs0") */
+	struct led_trigger *led_trig;
+};
+
+static bool force_probe;
+module_param(force_probe, bool, 0444);
+MODULE_PARM_DESC(force_probe, "Probe ZSI SLIC even without a Device Tree node");
+
+static struct class *fxs_class;
+static dev_t fxs_base_devt;
+static struct platform_device *fallback_pdev;
+
+/* 64-entry sine LUT scaled to amplitude 5000 (~ -13 dBm0 for telephony/modem) */
+static const s16 sine64_lut[64] = {
+	    0,   490,   975,  1451,  1913,  2357,  2778,  3172,
+	 3536,  3865,  4157,  4409,  4619,  4785,  4904,  4976,
+	 5000,  4976,  4904,  4785,  4619,  4409,  4157,  3865,
+	 3536,  3172,  2778,  2357,  1913,  1451,   975,   490,
+	    0,  -490,  -975, -1451, -1913, -2357, -2778, -3172,
+	-3536, -3865, -4157, -4409, -4619, -4785, -4904, -4976,
+	-5000, -4976, -4904, -4785, -4619, -4409, -4157, -3865,
+	-3536, -3172, -2778, -2357, -1913, -1451,  -975,  -490,
+};
+
+static inline u32 fifo_count(const struct pcm_fifo *f)
+{
+	return (f->head - f->tail) & PCM_FIFO_MASK;
+}
+
+static inline u32 fifo_space(const struct pcm_fifo *f)
+{
+	return PCM_FIFO_MASK - fifo_count(f);
+}
+
+/* ---------------- PER_SPI ZSI MPI Low-Level Bus ---------------- */
+
+static int per_spi_byte(struct rtl9617c_fxs *fxs, u8 tx, bool is_write, u8 *rx)
+{
+	u32 cfg, ctrl;
+	int timeout;
+
+	writel(0x18, fxs->spi + PER_SPI_CLK);	/* 2.5 MHz */
+	writel(0x0f, fxs->spi + PER_SPI_MODE);	/* CPOL=1 CPHA=1 ZSI */
+	writel(1, fxs->spi + PER_SPI_INT);
+
+	ctrl = readl(fxs->spi + PER_SPI_CTRL);
+	if (ctrl & BIT(0))
+		writel(ctrl, fxs->spi + PER_SPI_CTRL);
+
+	writel(is_write ? (((u32)tx) << 24) : 0U, fxs->spi + PER_SPI_TX0);
+	cfg = (7U << 16) | (1U << 8) | 0x03U;
+	writel(cfg, fxs->spi + PER_SPI_CFG);
+
+	ctrl = readl(fxs->spi + PER_SPI_CTRL);
+	writel(ctrl | BIT(7), fxs->spi + PER_SPI_CTRL);
+
+	for (timeout = 0; timeout < 10000; timeout++) {
+		ctrl = readl(fxs->spi + PER_SPI_CTRL);
+		if (ctrl & BIT(0)) {
+			u32 r1 = readl(fxs->spi + PER_SPI_RX1);
+
+			writel(ctrl, fxs->spi + PER_SPI_CTRL);
+			if (rx)
+				*rx = (u8)(r1 & 0xff);
+			udelay(ZSI_SPI_DELAY_US);
+			return 0;
+		}
+		udelay(1);
+	}
+	return -ETIMEDOUT;
+}
+
+static void vp_mpi_nops(struct rtl9617c_fxs *fxs, int count)
+{
+	int i;
+
+	for (i = 0; i < count; i++)
+		per_spi_byte(fxs, VP886_R_NOOP, true, NULL);
+}
+
+static int vp_mpi_read(struct rtl9617c_fxs *fxs, u8 ec, u8 cmd, u8 *buf, int len)
+{
+	int i, ret;
+
+	if (cmd != VP886_R_EC_RD) {
+		ret = per_spi_byte(fxs, VP886_R_EC_WR, true, NULL);
+		if (ret)
+			return ret;
+		ret = per_spi_byte(fxs, ec, true, NULL);
+		if (ret)
+			return ret;
+	}
+	ret = per_spi_byte(fxs, cmd, true, NULL);
+	if (ret)
+		return ret;
+	ret = per_spi_byte(fxs, VP886_R_NOOP, true, NULL);
+	if (ret)
+		return ret;
+	for (i = 0; i < len; i++) {
+		ret = per_spi_byte(fxs, 0x00, false, &buf[i]);
+		if (ret)
+			return ret;
+	}
+	return 0;
+}
+
+static int vp_mpi_write(struct rtl9617c_fxs *fxs, u8 ec, u8 cmd, const u8 *buf, int len)
+{
+	int i, ret;
+
+	if (cmd != VP886_R_EC_WR) {
+		ret = per_spi_byte(fxs, VP886_R_EC_WR, true, NULL);
+		if (ret)
+			return ret;
+		ret = per_spi_byte(fxs, ec, true, NULL);
+		if (ret)
+			return ret;
+	}
+	ret = per_spi_byte(fxs, cmd, true, NULL);
+	if (ret)
+		return ret;
+	for (i = 0; i < len; i++) {
+		ret = per_spi_byte(fxs, buf[i], true, NULL);
+		if (ret)
+			return ret;
+	}
+	return 0;
+}
+
+static int vp_mpi_w1(struct rtl9617c_fxs *fxs, u8 ec, u8 cmd, u8 val)
+{
+	return vp_mpi_write(fxs, ec, cmd, &val, 1);
+}
+
+static int vp_mpi_cmd(struct rtl9617c_fxs *fxs, u8 ec, u8 cmd)
+{
+	return vp_mpi_write(fxs, ec, cmd, NULL, 0);
+}
+
+/* ---------------- Cortina SSP0 + DMA_SSP Hardware Control ---------------- */
+
+static void ssp0_dma_start(struct rtl9617c_fxs *fxs)
+{
+	u32 v;
+	int i;
+
+	memset(fxs->tx_buf, 0, SSP_NUM_DESC * SSP_DESC_BYTES);
+	memset(fxs->rx_buf, 0, SSP_NUM_DESC * SSP_DESC_BYTES);
+
+	for (i = 0; i < SSP_NUM_DESC; i++) {
+		fxs->tx_desc[i].buf_addr = (u32)(fxs->tx_buf_dma + i * SSP_DESC_BYTES);
+		fxs->tx_desc[i].ctrl = BIT(24) | ((u32)SSP_DESC_BYTES << 8);
+		fxs->rx_desc[i].buf_addr = (u32)(fxs->rx_buf_dma + i * SSP_DESC_BYTES);
+		fxs->rx_desc[i].ctrl = ((u32)SSP_DESC_BYTES << 8);
+	}
+	wmb();
+
+	/* Exact SSP-only DMA soft reset (DMA_GLB_SSP+0x04 BIT(3), never touches DMA_LSO) */
+	writel(readl(fxs->dma_glb + 0x04) | BIT(3), fxs->dma_glb + 0x04);
+	udelay(20);
+	writel(readl(fxs->dma_glb + 0x04) & ~BIT(3), fxs->dma_glb + 0x04);
+	udelay(20);
+
+	writel(readl(fxs->dma_glb + 0x00) | BIT(0), fxs->dma_glb + 0x00);
+	writel(readl(fxs->dma_glb + 0x04) | BIT(0), fxs->dma_glb + 0x04);
+	writel(0, fxs->dma_ssp + 0x30);
+	writel(0, fxs->dma_ssp + 0x38);
+	writel(0, fxs->dma_ssp + 0x34);
+	writel(0, fxs->dma_ssp + 0x3c);
+
+	/* SSP0: 49.152 MHz / 24 = 2.048000 MHz ZSI (exact 8000.000 Hz PCM) */
+	v = (readl(fxs->ssp0 + 0x18) & ~0x0fff0fffU) | (4U << 16) | (0x7fU << 20) | 0x7fU;
+	writel(v, fxs->ssp0 + 0x18);
+	writel(0x15555555U, fxs->ssp0 + 0x14);
+	writel(0xfffffffcU, fxs->ssp0 + 0x58);
+
+	v = readl(fxs->ssp0 + 0x0c);
+	v &= ~(BIT(29) | BIT(28) | BIT(24) | BIT(16));
+	v |= BIT(26) | BIT(25) | BIT(17);
+	writel(v, fxs->ssp0 + 0x0c);
+
+	writel((1U << 28) | (31U << 16) | (7U << 12) | 7U, fxs->ssp0 + 0x10);
+
+	/* 4 x 16-bit slots (slots 2,3,4,5 and 18,19,20,21 => 640B / 10ms, 128B aligned) */
+	writel(0x003c003cU, fxs->ssp0 + 0x28);
+	writel(0, fxs->ssp0 + 0x2c);
+	writel(0, fxs->ssp0 + 0x30);
+	writel(0, fxs->ssp0 + 0x34);
+	writel(0x003c003cU, fxs->ssp0 + 0x38);
+	writel(0, fxs->ssp0 + 0x3c);
+	writel(0, fxs->ssp0 + 0x40);
+	writel(0, fxs->ssp0 + 0x44);
+
+	writel(0x77777777U, fxs->ssp0 + 0x48);
+	writel(0x77777777U, fxs->ssp0 + 0x4c);
+	writel(0x77777777U, fxs->ssp0 + 0x50);
+	writel(0x77777777U, fxs->ssp0 + 0x54);
+
+	v = readl(fxs->ssp0 + 0x04);
+	v &= ~(0x0e000000U | 0xc000U | BIT(3) | BIT(2));
+	v |= (1U << 25) | 0xc000U | 0x03U;
+	writel(v, fxs->ssp0 + 0x04);
+
+	writel(readl(fxs->dma_ssp + 0x00) | BIT(1), fxs->dma_ssp + 0x00);
+	writel((readl(fxs->dma_ssp + 0x18) & ~BIT(0)) | BIT(1), fxs->dma_ssp + 0x18);
+	udelay(10);
+
+	writel((u32)((fxs->rx_desc_dma & ~0xfU) | SSP_LOG2_NUM_DESC), fxs->dma_ssp + 0x04);
+	writel((u32)((fxs->tx_desc_dma & ~0xfU) | SSP_LOG2_NUM_DESC), fxs->dma_ssp + 0x1c);
+
+	writel(readl(fxs->dma_ssp + 0x00) & ~(BIT(3) | BIT(1)), fxs->dma_ssp + 0x00);
+	v = readl(fxs->dma_ssp + 0x18) & ~(BIT(3) | BIT(1));
+	writel(v, fxs->dma_ssp + 0x18);
+	writel(v | BIT(0), fxs->dma_ssp + 0x18);
+	udelay(10);
+
+	fxs->sw_rx_rp = 0;
+	fxs->sw_tx_wp = SSP_TX_AHEAD;
+	writel(fxs->sw_rx_rp, fxs->dma_ssp + 0x10);
+	writel(fxs->sw_tx_wp, fxs->dma_ssp + 0x24);
+
+	writel(readl(fxs->ssp0 + 0x08) | BIT(0), fxs->ssp0 + 0x08);
+	fxs->dma_running = true;
+}
+
+static void ssp0_dma_stop(struct rtl9617c_fxs *fxs)
+{
+	u32 v;
+
+	if (!fxs->dma_running)
+		return;
+
+	v = readl(fxs->ssp0 + 0x04);
+	writel(v | BIT(3), fxs->ssp0 + 0x04);
+	udelay(50);
+	writel(v & ~BIT(3), fxs->ssp0 + 0x04);
+	udelay(50);
+
+	writel((readl(fxs->dma_ssp + 0x18) & ~BIT(0)) | BIT(1), fxs->dma_ssp + 0x18);
+	writel(readl(fxs->dma_ssp + 0x00) | BIT(1), fxs->dma_ssp + 0x00);
+	writel(0, fxs->dma_ssp + 0x24);
+	writel(0, fxs->dma_ssp + 0x10);
+	fxs->dma_running = false;
+	msleep(5);
+}
+
+/* ---------------- Le9641 / Le9643 Profile & Line Control ---------------- */
+
+static const char *vp886_identify_pcn(u8 pcn)
+{
+	switch (pcn) {
+	case 0x49: return "Le9641";
+	case 0x4b: return "Le9661";
+	case 0x4d: return "Le9643/Le9651";
+	case 0x4f: return "Le9671";
+	case 0x73: return "ZL88601";
+	case 0x75: return "Le9642";
+	case 0x77: return "Le9662/ZL88602";
+	case 0x7b: return "ZL88701";
+	case 0x7d: return "Le9652";
+	case 0x7f: return "Le9672/ZL88702";
+	default:   return NULL;
+	}
+}
+
+static int fxs_probe_slic(struct rtl9617c_fxs *fxs, u8 *out_rcn, u8 *out_pcn, u8 *out_ec)
+{
+	u8 rcn_pcn[2] = { 0, 0 };
+	u8 ec_rb = 0;
+	const char *name;
+
+	vp_mpi_nops(fxs, 16);
+	if (vp_mpi_read(fxs, 0x01, VP886_R_RCNPCN_RD, rcn_pcn, 2))
+		return -ENODEV;
+
+	vp_mpi_w1(fxs, 0x01, VP886_R_EC_WR, 0x03);
+	vp_mpi_read(fxs, 0x01, VP886_R_EC_RD, &ec_rb, 1);
+
+	if (out_rcn)
+		*out_rcn = rcn_pcn[0];
+	if (out_pcn)
+		*out_pcn = rcn_pcn[1];
+	if (out_ec)
+		*out_ec = ec_rb;
+
+	name = vp886_identify_pcn(rcn_pcn[1]);
+	if (!name || ec_rb == 0x00 || ec_rb == 0xff)
+		return -ENODEV;
+
+	fxs->rcn = rcn_pcn[0];
+	fxs->pcn = rcn_pcn[1];
+	fxs->num_ch = (ec_rb & 0x02) ? 2 : 1;
+	fxs->chip_name = name;
+	return 0;
+}
+
+static void fxs_apply_opcond_locked(struct rtl9617c_fxs *fxs)
+{
+	u8 val = VP886_OPCOND_NORMAL;
+
+	if (fxs->loopback)
+		val |= VP886_OPCOND_LOOPBACK;
+	if (!fxs->highpass)
+		val |= VP886_OPCOND_HPF_DIS;
+
+	vp_mpi_w1(fxs, 0x01, VP886_R_OPCOND_WR, val);
+}
+
+static void fxs_apply_ac_profile_locked(struct rtl9617c_fxs *fxs, enum fxs_ac_profile prof)
+{
+	/* Exact stock PT1500-H10 AC_FXS_RF14_600R_DEF (600-ohm resistive — optimal for 56k modems) */
+	static const u8 disn_600r[1]   = { 0xf5 };
+	static const u8 zfir_600r[10]  = { 0xaa, 0x7b, 0xab, 0x2c, 0xa3, 0x25, 0xa5, 0x24, 0xb2, 0x3d };
+	static const u8 ziir_600r[5]   = { 0x2a, 0xaa, 0xa6, 0x9f, 0x01 };
+	static const u8 rflt_600r[14]  = { 0x1d, 0x01, 0xa3, 0xa0, 0x2e, 0xb2, 0xb2,
+					   0xba, 0xac, 0xa2, 0xa6, 0xcb, 0x3b, 0x45 };
+	static const u8 xflt_600r[12]  = { 0x2a, 0x20, 0x3c, 0xbc, 0x4e, 0xa6,
+					   0x2b, 0xa5, 0x2b, 0x3e, 0xba, 0x8f };
+	static const u8 bfir_600r[14]  = { 0x2a, 0x42, 0xa1, 0xcb, 0x1b, 0xa3, 0xa8,
+					   0xfb, 0x87, 0xaa, 0xfb, 0x9f, 0xa9, 0xf0 };
+
+	/* Exact stock PT1500-H10 AC_FXS_RF14_CN (China 200+680||100nF PSTN voice) */
+	static const u8 disn_cn[1]     = { 0xe9 };
+	static const u8 zfir_cn[10]    = { 0x5c, 0xb1, 0xaa, 0x23, 0x43, 0xeb, 0x32, 0xaa, 0x23, 0xb3 };
+	static const u8 ziir_cn[5]     = { 0x98, 0x94, 0x97, 0x9f, 0x01 };
+	static const u8 rflt_cn[14]    = { 0x2d, 0x01, 0x22, 0x30, 0x6a, 0x59, 0x2a,
+					   0xcb, 0xb4, 0xb2, 0xbf, 0x3b, 0xa3, 0x25 };
+	static const u8 xflt_cn[12]    = { 0x43, 0xc0, 0x3a, 0x45, 0x2b, 0xbd,
+					   0x4c, 0x2e, 0x4c, 0x25, 0x42, 0xad };
+	static const u8 bfir_cn[14]    = { 0xa4, 0x5a, 0x32, 0xb5, 0x12, 0xa1, 0xa2,
+					   0x3a, 0xa4, 0xb5, 0x64, 0x97, 0xaa, 0xf0 };
+
+	/* Shared nominal 0 dB gain & B-IIR coefficients */
+	static const u8 gr[2]          = { 0xa8, 0x71 };
+	static const u8 gx[2]          = { 0xa9, 0xf0 };
+	static const u8 vpgain[1]      = { 0x00 };
+	static const u8 biir[2]        = { 0x2e, 0x01 };
+
+	fxs->ac_profile = prof;
+
+	if (prof == FXS_AC_CN) {
+		vp_mpi_write(fxs, 0x01, VP886_R_DISN_WR,   disn_cn,  sizeof(disn_cn));
+		vp_mpi_write(fxs, 0x01, VP886_R_ZFIR_WR,   zfir_cn,  sizeof(zfir_cn));
+		vp_mpi_write(fxs, 0x01, VP886_R_ZIIR_WR,   ziir_cn,  sizeof(ziir_cn));
+		vp_mpi_write(fxs, 0x01, VP886_R_RFILT_WR,  rflt_cn,  sizeof(rflt_cn));
+		vp_mpi_write(fxs, 0x01, VP886_R_XFILT_WR,  xflt_cn,  sizeof(xflt_cn));
+		vp_mpi_write(fxs, 0x01, VP886_R_BFIR_WR,   bfir_cn,  sizeof(bfir_cn));
+	} else {
+		vp_mpi_write(fxs, 0x01, VP886_R_DISN_WR,   disn_600r, sizeof(disn_600r));
+		vp_mpi_write(fxs, 0x01, VP886_R_ZFIR_WR,   zfir_600r, sizeof(zfir_600r));
+		vp_mpi_write(fxs, 0x01, VP886_R_ZIIR_WR,   ziir_600r, sizeof(ziir_600r));
+		vp_mpi_write(fxs, 0x01, VP886_R_RFILT_WR,  rflt_600r, sizeof(rflt_600r));
+		vp_mpi_write(fxs, 0x01, VP886_R_XFILT_WR,  xflt_600r, sizeof(xflt_600r));
+		vp_mpi_write(fxs, 0x01, VP886_R_BFIR_WR,   bfir_600r, sizeof(bfir_600r));
+	}
+
+	vp_mpi_write(fxs, 0x01, VP886_R_GR_WR,     gr,     sizeof(gr));
+	vp_mpi_write(fxs, 0x01, VP886_R_GX_WR,     gx,     sizeof(gx));
+	vp_mpi_write(fxs, 0x01, VP886_R_VPGAIN_WR, vpgain, sizeof(vpgain));
+	vp_mpi_write(fxs, 0x01, VP886_R_BIIR_WR,   biir,   sizeof(biir));
+
+	if (fxs->loopback || prof == FXS_AC_RAW)
+		vp_mpi_w1(fxs, 0x01, VP886_R_OPFUNC_WR, VP886_OPFUNC_LINEAR);
+	else
+		vp_mpi_w1(fxs, 0x01, VP886_R_OPFUNC_WR,
+			  VP886_OPFUNC_LINEAR | VP886_OPFUNC_ALL_FILT);
+}
+
+static void fxs_update_led_locked(struct rtl9617c_fxs *fxs)
+{
+	if (!fxs->led_trig)
+		return;
+
+	if (fxs->ring_mode != FXS_RING_OFF) {
+		led_trigger_blink(fxs->led_trig, 150, 150);
+	} else if (fxs->hook_off ||
+		   fxs->line_state == FXS_ST_ACTIVE ||
+		   fxs->line_state == FXS_ST_POLREV) {
+		led_trigger_event(fxs->led_trig, LED_FULL);
+	} else {
+		led_trigger_event(fxs->led_trig, LED_OFF);
+	}
+}
+
+static void fxs_apply_hw_state_locked(struct rtl9617c_fxs *fxs, enum fxs_line_state st)
+{
+	enum fxs_line_state prev = fxs->line_state;
+	u8 reg;
+
+	switch (st) {
+	case FXS_ST_DISCONNECT:
+		reg = VP886_STATE_DISCONNECT;
+		break;
+	case FXS_ST_STANDBY:
+		reg = VP886_STATE_STANDBY;
+		break;
+	case FXS_ST_ACTIVE:
+		reg = VP886_STATE_ACTIVE | VP886_STATE_CODEC;
+		break;
+	case FXS_ST_POLREV:
+		reg = VP886_STATE_ACTIVE | VP886_STATE_POLREV | VP886_STATE_CODEC;
+		break;
+	case FXS_ST_RING:
+		reg = VP886_STATE_RINGING;
+		break;
+	default:
+		reg = VP886_STATE_STANDBY;
+		st = FXS_ST_STANDBY;
+		break;
+	}
+
+	vp_mpi_w1(fxs, 0x01, VP886_R_STATE_WR, reg);
+	if (prev == FXS_ST_RING && st != FXS_ST_RING) {
+		msleep(45);
+		vp_mpi_w1(fxs, 0x01, VP886_R_STATE_WR, reg);
+	}
+	fxs->line_state = st;
+	fxs_update_led_locked(fxs);
+}
+
+static void fxs_apply_loopback_locked(struct rtl9617c_fxs *fxs, bool enable)
+{
+	static const u8 icr4_ts[4]  = { 0x02, 0x00, 0x00, 0x00 };
+	static const u8 icr4_off[4] = { 0x00, 0x00, 0x00, 0x00 };
+
+	fxs->loopback = enable;
+	if (enable) {
+		vp_mpi_w1(fxs, 0x01, VP886_R_OPFUNC_WR, VP886_OPFUNC_LINEAR);
+		vp_mpi_write(fxs, 0x01, VP886_R_ICR4_WR, icr4_ts, 4);
+		fxs_apply_opcond_locked(fxs);
+		if (fxs->line_state != FXS_ST_ACTIVE && fxs->line_state != FXS_ST_POLREV)
+			fxs_apply_hw_state_locked(fxs, FXS_ST_ACTIVE);
+	} else {
+		fxs_apply_opcond_locked(fxs);
+		vp_mpi_write(fxs, 0x01, VP886_R_ICR4_WR, icr4_off, 4);
+		fxs_apply_ac_profile_locked(fxs, fxs->ac_profile);
+	}
+}
+
+static void fxs_init_slic_locked(struct rtl9617c_fxs *fxs)
+{
+	static const u8 devmode[2]  = { 0x14, 0x04 };
+	static const u8 swtiming[6] = { 0x95, 0x00, 0x94, 0x30, 0x94, 0x30 };
+	static const u8 swparam[3]  = { 0x53, 0x92, 0x00 };
+	static const u8 sscfg[2]    = { 0x7e, 0x19 };
+	static const u8 dcfeed[2]   = { 0x92, 0x27 };       /* ~48V Voc, ~25mA ILA */
+	static const u8 loopsup[5]  = { 0x1c, 0x84, 0x58, 0x80, 0x02 };
+	static const u8 ringgen[11] = { 0x08, 0x00, 0x00, 0x00, 0x44, 0x3a, 0x9d,
+					0x00, 0x00, 0x00, 0x00 };
+	u8 sig_ul[4];
+
+	vp_mpi_cmd(fxs, 0x01, VP886_R_HWRESET);
+	msleep(10);
+	vp_mpi_nops(fxs, 16);
+
+	vp_mpi_w1(fxs, 0x01, VP886_R_DEVCFG_WR, 0x02);
+	vp_mpi_w1(fxs, 0x01, VP886_R_CLKSLOTS_WR, 0x06);
+	vp_mpi_write(fxs, 0x01, VP886_R_DEVMODE_WR, devmode, sizeof(devmode));
+
+	/* Verified ZSI CH0 16-bit linear timeslots matching SSP0 sub-slot 0 */
+	vp_mpi_w1(fxs, 0x01, VP886_R_TXSLOT_WR, 0x01);
+	vp_mpi_w1(fxs, 0x01, VP886_R_RXSLOT_WR, 0x02);
+
+	vp_mpi_write(fxs, 0x01, VP886_R_SWTIMING_WR, swtiming, sizeof(swtiming));
+	vp_mpi_write(fxs, 0x01, VP886_R_SWPARAM_WR,  swparam,  sizeof(swparam));
+	vp_mpi_write(fxs, 0x01, VP886_R_SSCFG_WR,    sscfg,    sizeof(sscfg));
+	vp_mpi_write(fxs, 0x01, VP886_R_DCFEED_WR,   dcfeed,   sizeof(dcfeed));
+	vp_mpi_write(fxs, 0x01, VP886_R_LOOPSUP_WR,  loopsup,  sizeof(loopsup));
+	vp_mpi_write(fxs, 0x01, VP886_R_RINGGEN_WR,  ringgen,  sizeof(ringgen));
+
+	fxs_apply_ac_profile_locked(fxs, fxs->ac_profile);
+	fxs_apply_opcond_locked(fxs);
+
+	vp_mpi_w1(fxs, 0x01, VP886_R_SWCTRL_WR, 0x65);
+	msleep(20);
+	vp_mpi_read(fxs, 0x01, VP886_R_SIGREG_RD, sig_ul, 4);
+
+	fxs->ring_mode = FXS_RING_OFF;
+	fxs_apply_hw_state_locked(fxs, FXS_ST_STANDBY);
+	msleep(50);
+
+	vp_mpi_read(fxs, 0x01, VP886_R_STATE_RD, &fxs->last_hw_state, 1);
+	vp_mpi_read(fxs, 0x01, VP886_R_SWCTRL_RD, &fxs->last_swctrl, 1);
+	vp_mpi_read(fxs, 0x01, VP886_R_SIGREG_NO_UL_RD, fxs->last_sig, 4);
+	fxs->hook_off = !!(fxs->last_sig[0] & VP886_SIG0_HOOK);
+}
+
+static void fxs_powerdown_slic_locked(struct rtl9617c_fxs *fxs)
+{
+	vp_mpi_w1(fxs, 0x01, VP886_R_OPCOND_WR, 0xc0);
+	vp_mpi_w1(fxs, 0x01, VP886_R_STATE_WR, VP886_STATE_DISCONNECT);
+	msleep(10);
+	vp_mpi_w1(fxs, 0x01, VP886_R_SWCTRL_WR, 0x00);
+	msleep(10);
+	vp_mpi_cmd(fxs, 0x01, VP886_R_HWRESET);
+	msleep(5);
+}
+
+/* ---------------- Real-Time 8 kHz S16_LE PCM Ring + ALSA Engine ---------------- */
+
+static inline s16 fxs_next_tone_sample(struct rtl9617c_fxs *fxs)
+{
+	u32 step1 = 0, step2 = 0, cnt;
+	bool gate = false;
+
+	switch (fxs->tone_mode) {
+	case FXS_TONE_DIAL:
+		/* 450 Hz continuous (China PSTN): 450/8000 * 2^32 */
+		step1 = 241591910U;
+		gate = true;
+		break;
+	case FXS_TONE_US_DIAL:
+		/* 350 Hz + 440 Hz dual-tone (North America / Dreamcast / USR) */
+		step1 = 187904819U;
+		step2 = 236223201U;
+		gate = true;
+		break;
+	case FXS_TONE_JP_DIAL:
+		/* 400 Hz continuous (Japan NTT) */
+		step1 = 214748365U;
+		gate = true;
+		break;
+	case FXS_TONE_BUSY:
+		step1 = 241591910U;
+		cnt = fxs->tone_sample_cnt % 5600U;
+		gate = (cnt < 2800U);
+		fxs->tone_sample_cnt = cnt + 1;
+		break;
+	case FXS_TONE_RINGBACK:
+		step1 = 241591910U;
+		cnt = fxs->tone_sample_cnt % 40000U;
+		gate = (cnt < 8000U);
+		fxs->tone_sample_cnt = cnt + 1;
+		break;
+	case FXS_TONE_CED:
+		/* 2100 Hz ITU-T V.25 modem answer tone: 2100/8000 * 2^32 */
+		step1 = 1127428915U;
+		gate = true;
+		break;
+	case FXS_TONE_1KHZ:
+		step1 = 536870912U;
+		gate = true;
+		break;
+	default:
+		return 0;
+	}
+
+	fxs->tone_phase1 += step1;
+	if (step2)
+		fxs->tone_phase2 += step2;
+	if (!gate)
+		return 0;
+
+	if (step2)
+		return (s16)((sine64_lut[fxs->tone_phase1 >> 26] +
+			      sine64_lut[fxs->tone_phase2 >> 26]) >> 1);
+	return sine64_lut[fxs->tone_phase1 >> 26];
+}
+
+static enum hrtimer_restart fxs_pcm_timer_cb(struct hrtimer *timer)
+{
+	struct rtl9617c_fxs *fxs = container_of(timer, struct rtl9617c_fxs, pcm_timer);
+	unsigned long flags;
+	u32 hw_rx_wp, hw_tx_rp, queued;
+	bool rx_woke = false, tx_woke = false;
+	s16 rx_blk[SSP_FRAME_SAMPLES];
+	s16 tx_blk[SSP_FRAME_SAMPLES];
+	int budget = 8;
+
+	if (unlikely(fxs->stopping || !fxs->dma_running))
+		return HRTIMER_NORESTART;
+
+	/* 1. Drain completed RX descriptors into rx_fifo and ALSA capture */
+	hw_rx_wp = readl(fxs->dma_ssp + 0x0c) & 0x1fff;
+	if (hw_rx_wp < SSP_NUM_DESC) {
+		rmb();
+		while (fxs->sw_rx_rp != hw_rx_wp && budget-- > 0) {
+			u32 idx = fxs->sw_rx_rp;
+			const u16 *src = fxs->rx_buf + idx * (SSP_DESC_BYTES / 2);
+			u16 peak = 0;
+			int k;
+
+			for (k = 0; k < SSP_FRAME_SAMPLES; k++) {
+				s16 smp = (s16)src[k * SSP_SUBSLOTS];
+				u16 mag = (smp < 0) ? (u16)(-smp) : (u16)smp;
+
+				rx_blk[k] = smp;
+				if (mag > peak)
+					peak = mag;
+			}
+
+			spin_lock_irqsave(&fxs->pcm_lock, flags);
+			for (k = 0; k < SSP_FRAME_SAMPLES; k++) {
+				if (fifo_space(&fxs->rx_fifo) > 0) {
+					fxs->rx_fifo.buf[fxs->rx_fifo.head] = rx_blk[k];
+					fxs->rx_fifo.head = (fxs->rx_fifo.head + 1) & PCM_FIFO_MASK;
+				} else if (atomic_read(&fxs->open_count) > 0) {
+					fxs->rx_overruns++;
+				}
+			}
+			fxs->rx_peak = peak;
+			fxs->rx_frames++;
+			spin_unlock_irqrestore(&fxs->pcm_lock, flags);
+
+#if IS_ENABLED(CONFIG_SND_PCM)
+			{
+				unsigned long aflags;
+
+				spin_lock_irqsave(&fxs->alsa_lock, aflags);
+				if (fxs->alsa_rx_sub && READ_ONCE(fxs->alsa_rx_running)) {
+					struct snd_pcm_runtime *rt = fxs->alsa_rx_sub->runtime;
+
+					if (rt && rt->dma_area && rt->buffer_size) {
+						u32 pos = fxs->alsa_rx_pos;
+						u32 bsz = (u32)rt->buffer_size;
+						u32 first = min_t(u32, SSP_FRAME_SAMPLES, bsz - pos);
+						s16 *dst = (s16 *)rt->dma_area;
+
+						memcpy(dst + pos, rx_blk, first * sizeof(s16));
+						if (first < SSP_FRAME_SAMPLES)
+							memcpy(dst, rx_blk + first,
+							       (SSP_FRAME_SAMPLES - first) * sizeof(s16));
+						pos += SSP_FRAME_SAMPLES;
+						if (pos >= bsz)
+							pos -= bsz;
+						WRITE_ONCE(fxs->alsa_rx_pos, pos);
+						fxs->alsa_rx_period_acc += SSP_FRAME_SAMPLES;
+						if (fxs->alsa_rx_period_acc >= rt->period_size) {
+							fxs->alsa_rx_period_acc %= rt->period_size;
+							snd_pcm_period_elapsed(fxs->alsa_rx_sub);
+						}
+					}
+				}
+				spin_unlock_irqrestore(&fxs->alsa_lock, aflags);
+			}
+#endif
+
+			fxs->rx_desc[idx].ctrl = ((u32)SSP_DESC_BYTES << 8);
+			fxs->sw_rx_rp = (idx + 1) % SSP_NUM_DESC;
+			rx_woke = true;
+		}
+		if (rx_woke) {
+			wmb();
+			writel(fxs->sw_rx_rp, fxs->dma_ssp + 0x10);
+		}
+	}
+
+	/* 2. Refill TX ring to stay SSP_TX_AHEAD ahead of hw_tx_rp */
+	hw_tx_rp = readl(fxs->dma_ssp + 0x28) & 0x1fff;
+	if (hw_tx_rp < SSP_NUM_DESC) {
+		queued = (fxs->sw_tx_wp + SSP_NUM_DESC - hw_tx_rp) % SSP_NUM_DESC;
+		if (queued > SSP_NUM_DESC / 2) {
+			fxs->sw_tx_wp = hw_tx_rp;
+			queued = 0;
+			fxs->tx_underruns++;
+		}
+		while (queued < SSP_TX_AHEAD) {
+			u32 idx = fxs->sw_tx_wp;
+			u16 *dst = fxs->tx_buf + idx * (SSP_DESC_BYTES / 2);
+			u16 peak = 0;
+			bool got_alsa = false;
+			int k;
+
+#if IS_ENABLED(CONFIG_SND_PCM)
+			{
+				unsigned long aflags;
+
+				spin_lock_irqsave(&fxs->alsa_lock, aflags);
+				if (fxs->alsa_tx_sub && READ_ONCE(fxs->alsa_tx_running)) {
+					struct snd_pcm_runtime *rt = fxs->alsa_tx_sub->runtime;
+
+					if (rt && rt->dma_area && rt->buffer_size) {
+						u32 pos = fxs->alsa_tx_pos;
+						u32 bsz = (u32)rt->buffer_size;
+						u32 first = min_t(u32, SSP_FRAME_SAMPLES, bsz - pos);
+						const s16 *src = (const s16 *)rt->dma_area;
+
+						memcpy(tx_blk, src + pos, first * sizeof(s16));
+						if (first < SSP_FRAME_SAMPLES)
+							memcpy(tx_blk + first, src,
+							       (SSP_FRAME_SAMPLES - first) * sizeof(s16));
+						pos += SSP_FRAME_SAMPLES;
+						if (pos >= bsz)
+							pos -= bsz;
+						WRITE_ONCE(fxs->alsa_tx_pos, pos);
+						fxs->alsa_tx_period_acc += SSP_FRAME_SAMPLES;
+						if (fxs->alsa_tx_period_acc >= rt->period_size) {
+							fxs->alsa_tx_period_acc %= rt->period_size;
+							snd_pcm_period_elapsed(fxs->alsa_tx_sub);
+						}
+						got_alsa = true;
+					}
+				}
+				spin_unlock_irqrestore(&fxs->alsa_lock, aflags);
+			}
+#endif
+
+			spin_lock_irqsave(&fxs->pcm_lock, flags);
+			for (k = 0; k < SSP_FRAME_SAMPLES; k++) {
+				s16 smp;
+				u16 mag;
+
+				if (got_alsa) {
+					smp = tx_blk[k];
+				} else if (fifo_count(&fxs->tx_fifo) > 0) {
+					smp = fxs->tx_fifo.buf[fxs->tx_fifo.tail];
+					fxs->tx_fifo.tail = (fxs->tx_fifo.tail + 1) & PCM_FIFO_MASK;
+					tx_woke = true;
+				} else if (fxs->tone_mode != FXS_TONE_OFF) {
+					smp = fxs_next_tone_sample(fxs);
+				} else {
+					smp = 0;
+				}
+
+				mag = (smp < 0) ? (u16)(-smp) : (u16)smp;
+				if (mag > peak)
+					peak = mag;
+
+				dst[k * SSP_SUBSLOTS + 0] = (u16)smp;
+				dst[k * SSP_SUBSLOTS + 1] = 0;
+				dst[k * SSP_SUBSLOTS + 2] = 0;
+				dst[k * SSP_SUBSLOTS + 3] = 0;
+			}
+			fxs->tx_peak = peak;
+			fxs->tx_frames++;
+			spin_unlock_irqrestore(&fxs->pcm_lock, flags);
+
+			fxs->tx_desc[idx].ctrl = BIT(24) | ((u32)SSP_DESC_BYTES << 8);
+			fxs->sw_tx_wp = (idx + 1) % SSP_NUM_DESC;
+			queued++;
+		}
+		wmb();
+		writel(fxs->sw_tx_wp, fxs->dma_ssp + 0x24);
+	}
+
+	if (rx_woke)
+		wake_up_interruptible(&fxs->rx_wq);
+	if (tx_woke)
+		wake_up_interruptible(&fxs->tx_wq);
+
+	hrtimer_forward_now(timer, ktime_set(0, PCM_TIMER_NS));
+	return HRTIMER_RESTART;
+}
+
+/* ---------------- Optional ALSA PCM Driver (hw:0,0: 8 kHz S16_LE Mono) ---------------- */
+
+#if IS_ENABLED(CONFIG_SND_PCM)
+static const struct snd_pcm_hardware fxs_alsa_hw = {
+	.info             = SNDRV_PCM_INFO_MMAP | SNDRV_PCM_INFO_INTERLEAVED |
+			    SNDRV_PCM_INFO_BLOCK_TRANSFER | SNDRV_PCM_INFO_MMAP_VALID,
+	.formats          = SNDRV_PCM_FMTBIT_S16_LE,
+	.rates            = SNDRV_PCM_RATE_8000,
+	.rate_min         = 8000,
+	.rate_max         = 8000,
+	.channels_min     = 1,
+	.channels_max     = 1,
+	.buffer_bytes_max = 32768,
+	.period_bytes_min = 160,	/* 10ms = 80 samples */
+	.period_bytes_max = 8192,
+	.periods_min      = 2,
+	.periods_max      = 64,
+};
+
+static int fxs_alsa_open(struct snd_pcm_substream *substream)
+{
+	struct rtl9617c_fxs *fxs = snd_pcm_substream_chip(substream);
+	unsigned long flags;
+
+	substream->runtime->hw = fxs_alsa_hw;
+	snd_pcm_hw_constraint_step(substream->runtime, 0,
+				   SNDRV_PCM_HW_PARAM_PERIOD_SIZE, SSP_FRAME_SAMPLES);
+	snd_pcm_hw_constraint_step(substream->runtime, 0,
+				   SNDRV_PCM_HW_PARAM_BUFFER_SIZE, SSP_FRAME_SAMPLES);
+
+	spin_lock_irqsave(&fxs->alsa_lock, flags);
+	if (substream->stream == SNDRV_PCM_STREAM_PLAYBACK) {
+		fxs->alsa_tx_sub = substream;
+		WRITE_ONCE(fxs->alsa_tx_running, 0);
+		WRITE_ONCE(fxs->alsa_tx_pos, 0);
+		fxs->alsa_tx_period_acc = 0;
+	} else {
+		fxs->alsa_rx_sub = substream;
+		WRITE_ONCE(fxs->alsa_rx_running, 0);
+		WRITE_ONCE(fxs->alsa_rx_pos, 0);
+		fxs->alsa_rx_period_acc = 0;
+	}
+	spin_unlock_irqrestore(&fxs->alsa_lock, flags);
+	return 0;
+}
+
+static int fxs_alsa_close(struct snd_pcm_substream *substream)
+{
+	struct rtl9617c_fxs *fxs = snd_pcm_substream_chip(substream);
+	unsigned long flags;
+
+	spin_lock_irqsave(&fxs->alsa_lock, flags);
+	if (substream->stream == SNDRV_PCM_STREAM_PLAYBACK) {
+		WRITE_ONCE(fxs->alsa_tx_running, 0);
+		fxs->alsa_tx_sub = NULL;
+	} else {
+		WRITE_ONCE(fxs->alsa_rx_running, 0);
+		fxs->alsa_rx_sub = NULL;
+	}
+	spin_unlock_irqrestore(&fxs->alsa_lock, flags);
+	return 0;
+}
+
+static int fxs_alsa_prepare(struct snd_pcm_substream *substream)
+{
+	struct rtl9617c_fxs *fxs = snd_pcm_substream_chip(substream);
+	unsigned long flags;
+
+	spin_lock_irqsave(&fxs->alsa_lock, flags);
+	if (substream->stream == SNDRV_PCM_STREAM_PLAYBACK) {
+		WRITE_ONCE(fxs->alsa_tx_pos, 0);
+		fxs->alsa_tx_period_acc = 0;
+	} else {
+		WRITE_ONCE(fxs->alsa_rx_pos, 0);
+		fxs->alsa_rx_period_acc = 0;
+	}
+	spin_unlock_irqrestore(&fxs->alsa_lock, flags);
+	return 0;
+}
+
+static int fxs_alsa_trigger(struct snd_pcm_substream *substream, int cmd)
+{
+	struct rtl9617c_fxs *fxs = snd_pcm_substream_chip(substream);
+
+	switch (cmd) {
+	case SNDRV_PCM_TRIGGER_START:
+	case SNDRV_PCM_TRIGGER_RESUME:
+		if (substream->stream == SNDRV_PCM_STREAM_PLAYBACK)
+			WRITE_ONCE(fxs->alsa_tx_running, 1);
+		else
+			WRITE_ONCE(fxs->alsa_rx_running, 1);
+		return 0;
+	case SNDRV_PCM_TRIGGER_STOP:
+	case SNDRV_PCM_TRIGGER_SUSPEND:
+		if (substream->stream == SNDRV_PCM_STREAM_PLAYBACK)
+			WRITE_ONCE(fxs->alsa_tx_running, 0);
+		else
+			WRITE_ONCE(fxs->alsa_rx_running, 0);
+		return 0;
+	default:
+		return -EINVAL;
+	}
+}
+
+static snd_pcm_uframes_t fxs_alsa_pointer(struct snd_pcm_substream *substream)
+{
+	struct rtl9617c_fxs *fxs = snd_pcm_substream_chip(substream);
+
+	if (substream->stream == SNDRV_PCM_STREAM_PLAYBACK)
+		return READ_ONCE(fxs->alsa_tx_pos);
+	return READ_ONCE(fxs->alsa_rx_pos);
+}
+
+static const struct snd_pcm_ops fxs_alsa_ops = {
+	.open    = fxs_alsa_open,
+	.close   = fxs_alsa_close,
+	.prepare = fxs_alsa_prepare,
+	.trigger = fxs_alsa_trigger,
+	.pointer = fxs_alsa_pointer,
+};
+
+static int fxs_alsa_register(struct rtl9617c_fxs *fxs)
+{
+	int ret;
+
+	spin_lock_init(&fxs->alsa_lock);
+	ret = snd_card_new(fxs->dev, -1, "rtl9617cfxs", THIS_MODULE, 0, &fxs->card);
+	if (ret)
+		return ret;
+
+	strscpy(fxs->card->driver, DRV_NAME, sizeof(fxs->card->driver));
+	strscpy(fxs->card->shortname, "RTL9617C FXS", sizeof(fxs->card->shortname));
+	snprintf(fxs->card->longname, sizeof(fxs->card->longname),
+		 "Realtek RTL9617C ZSI FXS (%s, 8kHz S16_LE)", fxs->chip_name);
+
+	ret = snd_pcm_new(fxs->card, "FXS PCM", 0, 1, 1, &fxs->pcm);
+	if (ret)
+		goto err_card;
+
+	fxs->pcm->private_data = fxs;
+	strscpy(fxs->pcm->name, "FXS 8kHz PCM", sizeof(fxs->pcm->name));
+	snd_pcm_set_ops(fxs->pcm, SNDRV_PCM_STREAM_PLAYBACK, &fxs_alsa_ops);
+	snd_pcm_set_ops(fxs->pcm, SNDRV_PCM_STREAM_CAPTURE, &fxs_alsa_ops);
+	snd_pcm_set_managed_buffer_all(fxs->pcm, SNDRV_DMA_TYPE_CONTINUOUS, NULL, 16384, 32768);
+
+	ret = snd_card_register(fxs->card);
+	if (ret)
+		goto err_card;
+
+	return 0;
+
+err_card:
+	snd_card_free(fxs->card);
+	fxs->card = NULL;
+	return ret;
+}
+
+static void fxs_alsa_unregister(struct rtl9617c_fxs *fxs)
+{
+	if (fxs->card) {
+		snd_card_free(fxs->card);
+		fxs->card = NULL;
+	}
+}
+#else
+static inline int fxs_alsa_register(struct rtl9617c_fxs *fxs) { return 0; }
+static inline void fxs_alsa_unregister(struct rtl9617c_fxs *fxs) {}
+#endif
+
+/* ---------------- 20ms Hook, Ring Cadence & Fault Watchdog ---------------- */
+
+static void fxs_set_tone_internal(struct rtl9617c_fxs *fxs, enum fxs_tone_mode mode)
+{
+	unsigned long flags;
+
+	spin_lock_irqsave(&fxs->pcm_lock, flags);
+	if (fxs->tone_mode != mode) {
+		fxs->tone_mode = mode;
+		fxs->tone_phase1 = 0;
+		fxs->tone_phase2 = 0;
+		fxs->tone_sample_cnt = 0;
+	}
+	spin_unlock_irqrestore(&fxs->pcm_lock, flags);
+}
+
+static void fxs_poll_work_fn(struct work_struct *work)
+{
+	struct rtl9617c_fxs *fxs = container_of(to_delayed_work(work),
+						struct rtl9617c_fxs, poll_work);
+	u8 sig[4], hw_state, swctrl;
+	bool new_hook, hook_changed = false;
+
+	if (fxs->stopping)
+		return;
+
+	mutex_lock(&fxs->spi_lock);
+
+	vp_mpi_read(fxs, 0x01, VP886_R_SIGREG_NO_UL_RD, sig, 4);
+	vp_mpi_read(fxs, 0x01, VP886_R_STATE_RD, &hw_state, 1);
+	vp_mpi_read(fxs, 0x01, VP886_R_SWCTRL_RD, &swctrl, 1);
+
+	memcpy(fxs->last_sig, sig, 4);
+	fxs->last_hw_state = hw_state;
+	fxs->last_swctrl = swctrl;
+
+	if ((sig[0] & (VP886_SIG0_CFAIL | VP886_SIG0_OCALM | VP886_SIG0_TEMPA)) ||
+	    (sig[2] & (VP886_SIG2_OVALM | VP886_SIG2_CPUVLO)) ||
+	    (hw_state & 0x0f) == VP886_STATE_SHUTDOWN) {
+		if (fxs->line_state != FXS_ST_DISCONNECT) {
+			fxs->faults++;
+			dev_warn(fxs->dev,
+				 "SLIC fault detected (SIG=%02x%02x%02x%02x STATE=%02x SWCTRL=%02x); disconnecting\n",
+				 sig[0], sig[1], sig[2], sig[3], hw_state, swctrl);
+			fxs->ring_mode = FXS_RING_OFF;
+			fxs_set_tone_internal(fxs, FXS_TONE_OFF);
+			fxs_apply_hw_state_locked(fxs, FXS_ST_DISCONNECT);
+		}
+		vp_mpi_read(fxs, 0x01, VP886_R_SIGREG_RD, sig, 4);
+		goto out_resched;
+	}
+
+	new_hook = !!(sig[0] & VP886_SIG0_HOOK);
+	if (new_hook != fxs->hook_off) {
+		fxs->hook_off = new_hook;
+		fxs->hook_events++;
+		hook_changed = true;
+		dev_info(fxs->dev, "line %s\n", new_hook ? "OFF-HOOK" : "ON-HOOK");
+
+		if (new_hook) {
+			if (fxs->ring_mode != FXS_RING_OFF) {
+				fxs->ring_mode = FXS_RING_OFF;
+				fxs_apply_hw_state_locked(fxs, FXS_ST_ACTIVE);
+			} else if (fxs->auto_mode && !fxs->loopback) {
+				fxs_apply_hw_state_locked(fxs, FXS_ST_ACTIVE);
+				if (atomic_read(&fxs->open_count) == 0)
+					fxs_set_tone_internal(fxs, fxs->default_dial_tone);
+			}
+		} else {
+			if (fxs->auto_mode && !fxs->loopback &&
+			    fxs->ring_mode == FXS_RING_OFF) {
+				fxs_set_tone_internal(fxs, FXS_TONE_OFF);
+				fxs_apply_hw_state_locked(fxs, FXS_ST_STANDBY);
+			}
+		}
+		fxs_update_led_locked(fxs);
+	}
+
+	if (fxs->ring_mode == FXS_RING_CADENCE && !fxs->hook_off) {
+		unsigned long now = jiffies;
+		unsigned long dur = fxs->ring_phase_on ? msecs_to_jiffies(1000) :
+							 msecs_to_jiffies(4000);
+		if (time_after_eq(now, fxs->ring_phase_jiffies + dur)) {
+			fxs->ring_phase_on = !fxs->ring_phase_on;
+			fxs->ring_phase_jiffies = now;
+			fxs_apply_hw_state_locked(fxs, fxs->ring_phase_on ?
+						  FXS_ST_RING : FXS_ST_STANDBY);
+		}
+	}
+
+out_resched:
+	mutex_unlock(&fxs->spi_lock);
+
+	if (hook_changed && fxs->chrdev) {
+		char *envp[2] = {
+			new_hook ? "FXS_HOOK=1" : "FXS_HOOK=0",
+			NULL,
+		};
+		kobject_uevent_env(&fxs->chrdev->kobj, KOBJ_CHANGE, envp);
+	}
+
+	if (!fxs->stopping)
+		schedule_delayed_work(&fxs->poll_work, msecs_to_jiffies(POLL_WORK_MS));
+}
+
+/* ---------------- Character Device (/dev/fxs0: 8 kHz S16_LE PCM) ---------------- */
+
+static int fxs_cdev_open(struct inode *inode, struct file *filp)
+{
+	struct rtl9617c_fxs *fxs = container_of(inode->i_cdev, struct rtl9617c_fxs, cdev);
+	unsigned long flags;
+
+	filp->private_data = fxs;
+	if (atomic_inc_return(&fxs->open_count) == 1) {
+		spin_lock_irqsave(&fxs->pcm_lock, flags);
+		fxs->rx_fifo.head = fxs->rx_fifo.tail = 0;
+		fxs->tx_fifo.head = fxs->tx_fifo.tail = 0;
+		spin_unlock_irqrestore(&fxs->pcm_lock, flags);
+	}
+	return 0;
+}
+
+static int fxs_cdev_release(struct inode *inode, struct file *filp)
+{
+	struct rtl9617c_fxs *fxs = filp->private_data;
+
+	atomic_dec(&fxs->open_count);
+	return 0;
+}
+
+static ssize_t fxs_cdev_read(struct file *filp, char __user *ubuf, size_t count, loff_t *ppos)
+{
+	struct rtl9617c_fxs *fxs = filp->private_data;
+	size_t want_samples = count / sizeof(s16);
+	size_t done = 0;
+	s16 tmp[160];
+
+	if (want_samples == 0)
+		return 0;
+
+	while (done < want_samples) {
+		unsigned long flags;
+		size_t chunk = min_t(size_t, want_samples - done, ARRAY_SIZE(tmp));
+		size_t avail, i;
+
+		spin_lock_irqsave(&fxs->pcm_lock, flags);
+		avail = fifo_count(&fxs->rx_fifo);
+		if (avail == 0) {
+			spin_unlock_irqrestore(&fxs->pcm_lock, flags);
+			if (done > 0)
+				break;
+			if (filp->f_flags & O_NONBLOCK)
+				return -EAGAIN;
+			if (wait_event_interruptible(fxs->rx_wq,
+						     fifo_count(&fxs->rx_fifo) > 0 || fxs->stopping))
+				return -ERESTARTSYS;
+			if (fxs->stopping)
+				return 0;
+			continue;
+		}
+		if (chunk > avail)
+			chunk = avail;
+		for (i = 0; i < chunk; i++) {
+			tmp[i] = fxs->rx_fifo.buf[fxs->rx_fifo.tail];
+			fxs->rx_fifo.tail = (fxs->rx_fifo.tail + 1) & PCM_FIFO_MASK;
+		}
+		spin_unlock_irqrestore(&fxs->pcm_lock, flags);
+
+		if (copy_to_user(ubuf + done * sizeof(s16), tmp, chunk * sizeof(s16)))
+			return done ? (ssize_t)(done * sizeof(s16)) : -EFAULT;
+		done += chunk;
+	}
+
+	return (ssize_t)(done * sizeof(s16));
+}
+
+static ssize_t fxs_cdev_write(struct file *filp, const char __user *ubuf, size_t count, loff_t *ppos)
+{
+	struct rtl9617c_fxs *fxs = filp->private_data;
+	size_t want_samples = count / sizeof(s16);
+	size_t done = 0;
+	s16 tmp[160];
+
+	if (want_samples == 0)
+		return 0;
+
+	while (done < want_samples) {
+		unsigned long flags;
+		size_t chunk = min_t(size_t, want_samples - done, ARRAY_SIZE(tmp));
+		size_t space, i;
+
+		if (copy_from_user(tmp, ubuf + done * sizeof(s16), chunk * sizeof(s16)))
+			return done ? (ssize_t)(done * sizeof(s16)) : -EFAULT;
+
+		for (i = 0; i < chunk; ) {
+			spin_lock_irqsave(&fxs->pcm_lock, flags);
+			space = fifo_space(&fxs->tx_fifo);
+			if (space == 0) {
+				spin_unlock_irqrestore(&fxs->pcm_lock, flags);
+				if (done + i > 0 && (filp->f_flags & O_NONBLOCK))
+					return (ssize_t)((done + i) * sizeof(s16));
+				if (filp->f_flags & O_NONBLOCK)
+					return -EAGAIN;
+				if (wait_event_interruptible(fxs->tx_wq,
+							     fifo_space(&fxs->tx_fifo) > 0 || fxs->stopping))
+					return (done + i) ? (ssize_t)((done + i) * sizeof(s16)) : -ERESTARTSYS;
+				if (fxs->stopping)
+					return (ssize_t)((done + i) * sizeof(s16));
+				continue;
+			}
+			while (i < chunk && space > 0) {
+				fxs->tx_fifo.buf[fxs->tx_fifo.head] = tmp[i++];
+				fxs->tx_fifo.head = (fxs->tx_fifo.head + 1) & PCM_FIFO_MASK;
+				space--;
+			}
+			spin_unlock_irqrestore(&fxs->pcm_lock, flags);
+		}
+		done += chunk;
+	}
+
+	return (ssize_t)(done * sizeof(s16));
+}
+
+static __poll_t fxs_cdev_poll(struct file *filp, poll_table *wait)
+{
+	struct rtl9617c_fxs *fxs = filp->private_data;
+	__poll_t mask = 0;
+	unsigned long flags;
+
+	poll_wait(filp, &fxs->rx_wq, wait);
+	poll_wait(filp, &fxs->tx_wq, wait);
+
+	spin_lock_irqsave(&fxs->pcm_lock, flags);
+	if (fifo_count(&fxs->rx_fifo) > 0)
+		mask |= EPOLLIN | EPOLLRDNORM;
+	if (fifo_space(&fxs->tx_fifo) > 0)
+		mask |= EPOLLOUT | EPOLLWRNORM;
+	spin_unlock_irqrestore(&fxs->pcm_lock, flags);
+
+	return mask;
+}
+
+static long fxs_cdev_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
+{
+	struct rtl9617c_fxs *fxs = filp->private_data;
+	int val;
+
+	switch (cmd) {
+	case FXS_IOC_GET_HOOK:
+		val = fxs->hook_off ? 1 : 0;
+		return put_user(val, (int __user *)arg);
+	case FXS_IOC_SET_STATE:
+		if (get_user(val, (int __user *)arg))
+			return -EFAULT;
+		if (val < FXS_ST_DISCONNECT || val > FXS_ST_RING)
+			return -EINVAL;
+		mutex_lock(&fxs->spi_lock);
+		fxs->ring_mode = (val == FXS_ST_RING) ? FXS_RING_CONT : FXS_RING_OFF;
+		fxs_apply_hw_state_locked(fxs, (enum fxs_line_state)val);
+		mutex_unlock(&fxs->spi_lock);
+		return 0;
+	case FXS_IOC_SET_RING:
+		if (get_user(val, (int __user *)arg))
+			return -EFAULT;
+		if (val < FXS_RING_OFF || val > FXS_RING_CONT)
+			return -EINVAL;
+		mutex_lock(&fxs->spi_lock);
+		fxs->ring_mode = (enum fxs_ring_mode)val;
+		if (val == FXS_RING_OFF) {
+			fxs_apply_hw_state_locked(fxs, fxs->hook_off ? FXS_ST_ACTIVE : FXS_ST_STANDBY);
+		} else if (!fxs->hook_off) {
+			fxs->ring_phase_on = true;
+			fxs->ring_phase_jiffies = jiffies;
+			fxs_apply_hw_state_locked(fxs, FXS_ST_RING);
+		}
+		mutex_unlock(&fxs->spi_lock);
+		return 0;
+	case FXS_IOC_SET_TONE:
+		if (get_user(val, (int __user *)arg))
+			return -EFAULT;
+		if (val < FXS_TONE_OFF || val > FXS_TONE_1KHZ)
+			return -EINVAL;
+		fxs_set_tone_internal(fxs, (enum fxs_tone_mode)val);
+		return 0;
+	case FXS_IOC_SET_LOOPBACK:
+		if (get_user(val, (int __user *)arg))
+			return -EFAULT;
+		mutex_lock(&fxs->spi_lock);
+		fxs_apply_loopback_locked(fxs, !!val);
+		mutex_unlock(&fxs->spi_lock);
+		return 0;
+	case FXS_IOC_SET_AC_PROFILE:
+		if (get_user(val, (int __user *)arg))
+			return -EFAULT;
+		if (val < FXS_AC_600R || val > FXS_AC_RAW)
+			return -EINVAL;
+		mutex_lock(&fxs->spi_lock);
+		fxs_apply_ac_profile_locked(fxs, (enum fxs_ac_profile)val);
+		mutex_unlock(&fxs->spi_lock);
+		return 0;
+	default:
+		return -ENOTTY;
+	}
+}
+
+static const struct file_operations fxs_cdev_fops = {
+	.owner          = THIS_MODULE,
+	.open           = fxs_cdev_open,
+	.release        = fxs_cdev_release,
+	.read           = fxs_cdev_read,
+	.write          = fxs_cdev_write,
+	.poll           = fxs_cdev_poll,
+	.unlocked_ioctl = fxs_cdev_ioctl,
+};
+
+/* ---------------- Sysfs Attributes (/sys/class/fxs/fxs0/) ---------------- */
+
+static const char *state_to_str(enum fxs_line_state st)
+{
+	switch (st) {
+	case FXS_ST_DISCONNECT: return "disconnect";
+	case FXS_ST_STANDBY:    return "standby";
+	case FXS_ST_ACTIVE:     return "active";
+	case FXS_ST_POLREV:     return "polrev";
+	case FXS_ST_RING:       return "ring";
+	default:                return "unknown";
+	}
+}
+
+static const char *ac_to_str(enum fxs_ac_profile prof)
+{
+	switch (prof) {
+	case FXS_AC_600R: return "600r";
+	case FXS_AC_CN:   return "cn";
+	case FXS_AC_RAW:  return "raw";
+	default:          return "unknown";
+	}
+}
+
+static const char *tone_to_str(enum fxs_tone_mode mode)
+{
+	switch (mode) {
+	case FXS_TONE_OFF:      return "off";
+	case FXS_TONE_DIAL:     return "dial";
+	case FXS_TONE_US_DIAL:  return "us_dial";
+	case FXS_TONE_JP_DIAL:  return "jp_dial";
+	case FXS_TONE_BUSY:     return "busy";
+	case FXS_TONE_RINGBACK: return "ringback";
+	case FXS_TONE_CED:      return "ced";
+	case FXS_TONE_1KHZ:     return "1khz";
+	default:                return "unknown";
+	}
+}
+
+static int parse_tone_str(const char *buf, enum fxs_tone_mode *out)
+{
+	if (sysfs_streq(buf, "off") || sysfs_streq(buf, "0"))
+		*out = FXS_TONE_OFF;
+	else if (sysfs_streq(buf, "dial"))
+		*out = FXS_TONE_DIAL;
+	else if (sysfs_streq(buf, "us_dial"))
+		*out = FXS_TONE_US_DIAL;
+	else if (sysfs_streq(buf, "jp_dial"))
+		*out = FXS_TONE_JP_DIAL;
+	else if (sysfs_streq(buf, "busy"))
+		*out = FXS_TONE_BUSY;
+	else if (sysfs_streq(buf, "ringback"))
+		*out = FXS_TONE_RINGBACK;
+	else if (sysfs_streq(buf, "ced"))
+		*out = FXS_TONE_CED;
+	else if (sysfs_streq(buf, "1khz"))
+		*out = FXS_TONE_1KHZ;
+	else
+		return -EINVAL;
+	return 0;
+}
+
+static ssize_t chip_show(struct device *dev, struct device_attribute *attr, char *buf)
+{
+	struct rtl9617c_fxs *fxs = dev_get_drvdata(dev);
+
+	return sysfs_emit(buf, "%s (RCN=0x%02x PCN=0x%02x ch=%u ZSI)\n",
+			  fxs->chip_name, fxs->rcn, fxs->pcn, fxs->num_ch);
+}
+static DEVICE_ATTR_RO(chip);
+
+static ssize_t hook_show(struct device *dev, struct device_attribute *attr, char *buf)
+{
+	struct rtl9617c_fxs *fxs = dev_get_drvdata(dev);
+
+	return sysfs_emit(buf, "%d\n", fxs->hook_off ? 1 : 0);
+}
+static DEVICE_ATTR_RO(hook);
+
+static ssize_t state_show(struct device *dev, struct device_attribute *attr, char *buf)
+{
+	struct rtl9617c_fxs *fxs = dev_get_drvdata(dev);
+
+	return sysfs_emit(buf, "%s\n", state_to_str(fxs->line_state));
+}
+
+static ssize_t state_store(struct device *dev, struct device_attribute *attr,
+			   const char *buf, size_t count)
+{
+	struct rtl9617c_fxs *fxs = dev_get_drvdata(dev);
+	enum fxs_line_state st;
+
+	if (sysfs_streq(buf, "disconnect"))
+		st = FXS_ST_DISCONNECT;
+	else if (sysfs_streq(buf, "standby"))
+		st = FXS_ST_STANDBY;
+	else if (sysfs_streq(buf, "active"))
+		st = FXS_ST_ACTIVE;
+	else if (sysfs_streq(buf, "polrev"))
+		st = FXS_ST_POLREV;
+	else if (sysfs_streq(buf, "ring"))
+		st = FXS_ST_RING;
+	else
+		return -EINVAL;
+
+	mutex_lock(&fxs->spi_lock);
+	fxs->ring_mode = (st == FXS_ST_RING) ? FXS_RING_CONT : FXS_RING_OFF;
+	fxs_apply_hw_state_locked(fxs, st);
+	mutex_unlock(&fxs->spi_lock);
+	return count;
+}
+static DEVICE_ATTR_RW(state);
+
+static ssize_t ac_profile_show(struct device *dev, struct device_attribute *attr, char *buf)
+{
+	struct rtl9617c_fxs *fxs = dev_get_drvdata(dev);
+
+	return sysfs_emit(buf, "%s\n", ac_to_str(fxs->ac_profile));
+}
+
+static ssize_t ac_profile_store(struct device *dev, struct device_attribute *attr,
+				const char *buf, size_t count)
+{
+	struct rtl9617c_fxs *fxs = dev_get_drvdata(dev);
+	enum fxs_ac_profile prof;
+
+	if (sysfs_streq(buf, "600r"))
+		prof = FXS_AC_600R;
+	else if (sysfs_streq(buf, "cn"))
+		prof = FXS_AC_CN;
+	else if (sysfs_streq(buf, "raw"))
+		prof = FXS_AC_RAW;
+	else
+		return -EINVAL;
+
+	mutex_lock(&fxs->spi_lock);
+	fxs_apply_ac_profile_locked(fxs, prof);
+	mutex_unlock(&fxs->spi_lock);
+	return count;
+}
+static DEVICE_ATTR_RW(ac_profile);
+
+static ssize_t highpass_show(struct device *dev, struct device_attribute *attr, char *buf)
+{
+	struct rtl9617c_fxs *fxs = dev_get_drvdata(dev);
+
+	return sysfs_emit(buf, "%d\n", fxs->highpass ? 1 : 0);
+}
+
+static ssize_t highpass_store(struct device *dev, struct device_attribute *attr,
+			      const char *buf, size_t count)
+{
+	struct rtl9617c_fxs *fxs = dev_get_drvdata(dev);
+	bool val;
+
+	if (kstrtobool(buf, &val))
+		return -EINVAL;
+
+	mutex_lock(&fxs->spi_lock);
+	fxs->highpass = val;
+	fxs_apply_opcond_locked(fxs);
+	mutex_unlock(&fxs->spi_lock);
+	return count;
+}
+static DEVICE_ATTR_RW(highpass);
+
+static ssize_t ring_show(struct device *dev, struct device_attribute *attr, char *buf)
+{
+	struct rtl9617c_fxs *fxs = dev_get_drvdata(dev);
+
+	return sysfs_emit(buf, "%d\n", (int)fxs->ring_mode);
+}
+
+static ssize_t ring_store(struct device *dev, struct device_attribute *attr,
+			  const char *buf, size_t count)
+{
+	struct rtl9617c_fxs *fxs = dev_get_drvdata(dev);
+	unsigned int val;
+
+	if (kstrtouint(buf, 0, &val) || val > FXS_RING_CONT)
+		return -EINVAL;
+
+	mutex_lock(&fxs->spi_lock);
+	fxs->ring_mode = (enum fxs_ring_mode)val;
+	if (val == FXS_RING_OFF) {
+		fxs_apply_hw_state_locked(fxs, fxs->hook_off ? FXS_ST_ACTIVE : FXS_ST_STANDBY);
+	} else if (!fxs->hook_off) {
+		fxs->ring_phase_on = true;
+		fxs->ring_phase_jiffies = jiffies;
+		fxs_apply_hw_state_locked(fxs, FXS_ST_RING);
+	}
+	mutex_unlock(&fxs->spi_lock);
+	return count;
+}
+static DEVICE_ATTR_RW(ring);
+
+static ssize_t tone_show(struct device *dev, struct device_attribute *attr, char *buf)
+{
+	struct rtl9617c_fxs *fxs = dev_get_drvdata(dev);
+
+	return sysfs_emit(buf, "%s\n", tone_to_str(fxs->tone_mode));
+}
+
+static ssize_t tone_store(struct device *dev, struct device_attribute *attr,
+			  const char *buf, size_t count)
+{
+	struct rtl9617c_fxs *fxs = dev_get_drvdata(dev);
+	enum fxs_tone_mode mode;
+
+	if (parse_tone_str(buf, &mode))
+		return -EINVAL;
+
+	fxs_set_tone_internal(fxs, mode);
+	return count;
+}
+static DEVICE_ATTR_RW(tone);
+
+static ssize_t dial_tone_show(struct device *dev, struct device_attribute *attr, char *buf)
+{
+	struct rtl9617c_fxs *fxs = dev_get_drvdata(dev);
+
+	return sysfs_emit(buf, "%s\n", tone_to_str(fxs->default_dial_tone));
+}
+
+static ssize_t dial_tone_store(struct device *dev, struct device_attribute *attr,
+			       const char *buf, size_t count)
+{
+	struct rtl9617c_fxs *fxs = dev_get_drvdata(dev);
+	enum fxs_tone_mode mode;
+
+	if (parse_tone_str(buf, &mode))
+		return -EINVAL;
+
+	mutex_lock(&fxs->spi_lock);
+	fxs->default_dial_tone = mode;
+	mutex_unlock(&fxs->spi_lock);
+	return count;
+}
+static DEVICE_ATTR_RW(dial_tone);
+
+static ssize_t auto_mode_show(struct device *dev, struct device_attribute *attr, char *buf)
+{
+	struct rtl9617c_fxs *fxs = dev_get_drvdata(dev);
+
+	return sysfs_emit(buf, "%d\n", fxs->auto_mode ? 1 : 0);
+}
+
+static ssize_t auto_mode_store(struct device *dev, struct device_attribute *attr,
+			       const char *buf, size_t count)
+{
+	struct rtl9617c_fxs *fxs = dev_get_drvdata(dev);
+	bool val;
+
+	if (kstrtobool(buf, &val))
+		return -EINVAL;
+
+	mutex_lock(&fxs->spi_lock);
+	fxs->auto_mode = val;
+	mutex_unlock(&fxs->spi_lock);
+	return count;
+}
+static DEVICE_ATTR_RW(auto_mode);
+
+static ssize_t loopback_show(struct device *dev, struct device_attribute *attr, char *buf)
+{
+	struct rtl9617c_fxs *fxs = dev_get_drvdata(dev);
+
+	return sysfs_emit(buf, "%d\n", fxs->loopback ? 1 : 0);
+}
+
+static ssize_t loopback_store(struct device *dev, struct device_attribute *attr,
+			      const char *buf, size_t count)
+{
+	struct rtl9617c_fxs *fxs = dev_get_drvdata(dev);
+	bool val;
+
+	if (kstrtobool(buf, &val))
+		return -EINVAL;
+
+	mutex_lock(&fxs->spi_lock);
+	fxs_apply_loopback_locked(fxs, val);
+	mutex_unlock(&fxs->spi_lock);
+	return count;
+}
+static DEVICE_ATTR_RW(loopback);
+
+static ssize_t stats_show(struct device *dev, struct device_attribute *attr, char *buf)
+{
+	struct rtl9617c_fxs *fxs = dev_get_drvdata(dev);
+
+	return sysfs_emit(buf,
+			  "chip=%s rcn=0x%02x pcn=0x%02x ch=%u ac=%s hpf=%d alsa=%d\n"
+			  "state=%s hw_state=0x%02x swctrl=0x%02x sig=%02x%02x%02x%02x\n"
+			  "hook=%d hook_events=%u ring=%d tone=%s dial_tone=%s auto_mode=%d loopback=%d\n"
+			  "rx_frames=%llu tx_frames=%llu rx_overruns=%llu tx_underruns=%llu faults=%u\n"
+			  "rx_peak=%u tx_peak=%u\n",
+			  fxs->chip_name, fxs->rcn, fxs->pcn, fxs->num_ch,
+			  ac_to_str(fxs->ac_profile), fxs->highpass ? 1 : 0,
+#if IS_ENABLED(CONFIG_SND_PCM)
+			  fxs->card ? 1 : 0,
+#else
+			  0,
+#endif
+			  state_to_str(fxs->line_state), fxs->last_hw_state, fxs->last_swctrl,
+			  fxs->last_sig[0], fxs->last_sig[1], fxs->last_sig[2], fxs->last_sig[3],
+			  fxs->hook_off ? 1 : 0, fxs->hook_events, (int)fxs->ring_mode,
+			  tone_to_str(fxs->tone_mode), tone_to_str(fxs->default_dial_tone),
+			  fxs->auto_mode ? 1 : 0, fxs->loopback ? 1 : 0,
+			  fxs->rx_frames, fxs->tx_frames, fxs->rx_overruns, fxs->tx_underruns,
+			  fxs->faults, fxs->rx_peak, fxs->tx_peak);
+}
+static DEVICE_ATTR_RO(stats);
+
+static struct attribute *fxs_attrs[] = {
+	&dev_attr_chip.attr,
+	&dev_attr_hook.attr,
+	&dev_attr_state.attr,
+	&dev_attr_ac_profile.attr,
+	&dev_attr_highpass.attr,
+	&dev_attr_ring.attr,
+	&dev_attr_tone.attr,
+	&dev_attr_dial_tone.attr,
+	&dev_attr_auto_mode.attr,
+	&dev_attr_loopback.attr,
+	&dev_attr_stats.attr,
+	NULL,
+};
+ATTRIBUTE_GROUPS(fxs);
+
+/* ---------------- Platform Driver Probe & Remove ---------------- */
+
+static int rtl9617c_fxs_probe(struct platform_device *pdev)
+{
+	struct device *dev = &pdev->dev;
+	struct rtl9617c_fxs *fxs;
+	int ret;
+
+	fxs = devm_kzalloc(dev, sizeof(*fxs), GFP_KERNEL);
+	if (!fxs)
+		return -ENOMEM;
+
+	fxs->dev = dev;
+	fxs->auto_mode = true;
+	fxs->ac_profile = FXS_AC_600R;		/* 600-ohm flat: optimal for 56k modems & voice */
+	fxs->highpass = true;
+	fxs->default_dial_tone = FXS_TONE_DIAL;	/* 450 Hz CN (switchable to us_dial / jp_dial) */
+	mutex_init(&fxs->spi_lock);
+	spin_lock_init(&fxs->pcm_lock);
+	init_waitqueue_head(&fxs->rx_wq);
+	init_waitqueue_head(&fxs->tx_wq);
+	INIT_DELAYED_WORK(&fxs->poll_work, fxs_poll_work_fn);
+	hrtimer_setup(&fxs->pcm_timer, fxs_pcm_timer_cb, CLOCK_MONOTONIC, HRTIMER_MODE_REL);
+
+	platform_set_drvdata(pdev, fxs);
+
+	ret = dma_coerce_mask_and_coherent(dev, DMA_BIT_MASK(32));
+	if (ret)
+		return ret;
+
+	fxs->pinctrl = ioremap(TAURUS_PINCTRL_BASE, TAURUS_PINCTRL_SIZE);
+	fxs->spi     = ioremap(TAURUS_PER_SPI_BASE, TAURUS_PER_SPI_SIZE);
+	fxs->dma_glb = ioremap(TAURUS_DMA_GLB_SSP_BASE, TAURUS_DMA_GLB_SSP_SIZE);
+	fxs->dma_ssp = ioremap(TAURUS_DMA_SSP_BASE, TAURUS_DMA_SSP_SIZE);
+	fxs->ssp0    = ioremap(TAURUS_SSP0_BASE, TAURUS_SSP0_SIZE);
+	if (!fxs->pinctrl || !fxs->spi || !fxs->dma_glb || !fxs->dma_ssp || !fxs->ssp0) {
+		ret = -ENOMEM;
+		goto err_unmap;
+	}
+
+	fxs->saved_mux1  = readl(fxs->pinctrl + 0x04);
+	fxs->saved_gpio2 = readl(fxs->pinctrl + 0x18);
+	writel(fxs->saved_mux1 | BIT(4) | BIT(6), fxs->pinctrl + 0x04);
+	writel(fxs->saved_gpio2 & ~(0x0000000fU | 0x00000fc0U), fxs->pinctrl + 0x18);
+
+	fxs->tx_desc = dma_alloc_coherent(dev, SSP_NUM_DESC * sizeof(*fxs->tx_desc),
+					  &fxs->tx_desc_dma, GFP_KERNEL);
+	fxs->rx_desc = dma_alloc_coherent(dev, SSP_NUM_DESC * sizeof(*fxs->rx_desc),
+					  &fxs->rx_desc_dma, GFP_KERNEL);
+	fxs->tx_buf  = dma_alloc_coherent(dev, SSP_NUM_DESC * SSP_DESC_BYTES,
+					  &fxs->tx_buf_dma, GFP_KERNEL);
+	fxs->rx_buf  = dma_alloc_coherent(dev, SSP_NUM_DESC * SSP_DESC_BYTES,
+					  &fxs->rx_buf_dma, GFP_KERNEL);
+	if (!fxs->tx_desc || !fxs->rx_desc || !fxs->tx_buf || !fxs->rx_buf) {
+		ret = -ENOMEM;
+		goto err_dma;
+	}
+
+	ssp0_dma_start(fxs);
+	/* Allow cold-boot Le9641/Le9643 ZSI PLL & POR wakeup (~50-100ms) */
+	msleep(100);
+
+	mutex_lock(&fxs->spi_lock);
+	{
+		u8 last_rcn = 0xff, last_pcn = 0xff, last_ec = 0xff;
+		int attempt;
+
+		for (attempt = 0; attempt < 4; attempt++) {
+			ret = fxs_probe_slic(fxs, &last_rcn, &last_pcn, &last_ec);
+			if (!ret)
+				break;
+			msleep(50);
+		}
+		if (ret) {
+			dev_info(fxs->dev,
+				 "no SLIC detected on ZSI bus (RCN=0x%02x PCN=0x%02x EC=0x%02x); "
+				 "assuming non-FXS hardware (e.g. PT1500-H01)\n",
+				 last_rcn, last_pcn, last_ec);
+			mutex_unlock(&fxs->spi_lock);
+			goto err_stop_ssp;
+		}
+	}
+
+	led_trigger_register_simple("fxs0", &fxs->led_trig);
+	fxs_init_slic_locked(fxs);
+	mutex_unlock(&fxs->spi_lock);
+
+	fxs->devt = fxs_base_devt;
+	cdev_init(&fxs->cdev, &fxs_cdev_fops);
+	fxs->cdev.owner = THIS_MODULE;
+	ret = cdev_add(&fxs->cdev, fxs->devt, 1);
+	if (ret)
+		goto err_powerdown;
+
+	fxs->chrdev = device_create_with_groups(fxs_class, dev, fxs->devt, fxs,
+						fxs_groups, "fxs0");
+	if (IS_ERR(fxs->chrdev)) {
+		ret = PTR_ERR(fxs->chrdev);
+		fxs->chrdev = NULL;
+		goto err_cdev;
+	}
+
+	ret = fxs_alsa_register(fxs);
+	if (ret)
+		dev_warn(dev, "ALSA registration failed (%d); /dev/fxs0 still available\n", ret);
+
+	hrtimer_start(&fxs->pcm_timer, ktime_set(0, PCM_TIMER_NS), HRTIMER_MODE_REL);
+	schedule_delayed_work(&fxs->poll_work, msecs_to_jiffies(POLL_WORK_MS));
+
+	dev_info(dev, "ready: %s (RCN=0x%02x PCN=0x%02x ch=%u ZSI, ac=%s, /dev/fxs0%s, PE0/PE1 free)\n",
+		 fxs->chip_name, fxs->rcn, fxs->pcn, fxs->num_ch,
+		 ac_to_str(fxs->ac_profile),
+#if IS_ENABLED(CONFIG_SND_PCM)
+		 fxs->card ? " + ALSA hw:0,0" : ""
+#else
+		 ""
+#endif
+	);
+	return 0;
+
+err_cdev:
+	cdev_del(&fxs->cdev);
+err_powerdown:
+	mutex_lock(&fxs->spi_lock);
+	fxs_powerdown_slic_locked(fxs);
+	mutex_unlock(&fxs->spi_lock);
+	led_trigger_unregister_simple(fxs->led_trig);
+err_stop_ssp:
+	ssp0_dma_stop(fxs);
+err_dma:
+	if (fxs->rx_buf)
+		dma_free_coherent(dev, SSP_NUM_DESC * SSP_DESC_BYTES, fxs->rx_buf, fxs->rx_buf_dma);
+	if (fxs->tx_buf)
+		dma_free_coherent(dev, SSP_NUM_DESC * SSP_DESC_BYTES, fxs->tx_buf, fxs->tx_buf_dma);
+	if (fxs->rx_desc)
+		dma_free_coherent(dev, SSP_NUM_DESC * sizeof(*fxs->rx_desc), fxs->rx_desc, fxs->rx_desc_dma);
+	if (fxs->tx_desc)
+		dma_free_coherent(dev, SSP_NUM_DESC * sizeof(*fxs->tx_desc), fxs->tx_desc, fxs->tx_desc_dma);
+	writel(fxs->saved_mux1, fxs->pinctrl + 0x04);
+	writel(fxs->saved_gpio2, fxs->pinctrl + 0x18);
+err_unmap:
+	if (fxs->ssp0)    iounmap(fxs->ssp0);
+	if (fxs->dma_ssp) iounmap(fxs->dma_ssp);
+	if (fxs->dma_glb) iounmap(fxs->dma_glb);
+	if (fxs->spi)     iounmap(fxs->spi);
+	if (fxs->pinctrl) iounmap(fxs->pinctrl);
+	return ret;
+}
+
+static void rtl9617c_fxs_remove(struct platform_device *pdev)
+{
+	struct rtl9617c_fxs *fxs = platform_get_drvdata(pdev);
+	struct device *dev = &pdev->dev;
+
+	fxs->stopping = true;
+	hrtimer_cancel(&fxs->pcm_timer);
+	cancel_delayed_work_sync(&fxs->poll_work);
+	wake_up_interruptible_all(&fxs->rx_wq);
+	wake_up_interruptible_all(&fxs->tx_wq);
+
+	fxs_alsa_unregister(fxs);
+
+	if (fxs->chrdev)
+		device_destroy(fxs_class, fxs->devt);
+	cdev_del(&fxs->cdev);
+
+	mutex_lock(&fxs->spi_lock);
+	if (fxs->led_trig)
+		led_trigger_event(fxs->led_trig, LED_OFF);
+	fxs_powerdown_slic_locked(fxs);
+	mutex_unlock(&fxs->spi_lock);
+
+	led_trigger_unregister_simple(fxs->led_trig);
+	ssp0_dma_stop(fxs);
+
+	dma_free_coherent(dev, SSP_NUM_DESC * SSP_DESC_BYTES, fxs->rx_buf, fxs->rx_buf_dma);
+	dma_free_coherent(dev, SSP_NUM_DESC * SSP_DESC_BYTES, fxs->tx_buf, fxs->tx_buf_dma);
+	dma_free_coherent(dev, SSP_NUM_DESC * sizeof(*fxs->rx_desc), fxs->rx_desc, fxs->rx_desc_dma);
+	dma_free_coherent(dev, SSP_NUM_DESC * sizeof(*fxs->tx_desc), fxs->tx_desc, fxs->tx_desc_dma);
+
+	writel(fxs->saved_mux1, fxs->pinctrl + 0x04);
+	writel(fxs->saved_gpio2, fxs->pinctrl + 0x18);
+
+	iounmap(fxs->ssp0);
+	iounmap(fxs->dma_ssp);
+	iounmap(fxs->dma_glb);
+	iounmap(fxs->spi);
+	iounmap(fxs->pinctrl);
+
+	dev_info(dev, "unloaded cleanly\n");
+}
+
+static const struct of_device_id rtl9617c_fxs_of_match[] = {
+	{ .compatible = "realtek,rtl9617c-fxs" },
+	{ /* sentinel */ }
+};
+MODULE_DEVICE_TABLE(of, rtl9617c_fxs_of_match);
+
+static struct platform_driver rtl9617c_fxs_driver = {
+	.probe  = rtl9617c_fxs_probe,
+	.remove = rtl9617c_fxs_remove,
+	.driver = {
+		.name           = DRV_NAME,
+		.of_match_table = rtl9617c_fxs_of_match,
+	},
+};
+
+static int __init rtl9617c_fxs_init(void)
+{
+	int ret;
+
+	ret = alloc_chrdev_region(&fxs_base_devt, 0, 1, DRV_NAME);
+	if (ret)
+		return ret;
+
+	fxs_class = class_create("fxs");
+	if (IS_ERR(fxs_class)) {
+		ret = PTR_ERR(fxs_class);
+		goto err_chrdev;
+	}
+
+	ret = platform_driver_register(&rtl9617c_fxs_driver);
+	if (ret)
+		goto err_class;
+
+	{
+		struct device_node *np = of_find_compatible_node(NULL, NULL, "realtek,rtl9617c-fxs");
+
+		/*
+		 * Bind automatically if:
+		 *  - force_probe=1 was explicitly requested, OR
+		 *  - the DTB does not declare a "realtek,rtl9617c-fxs" node at all
+		 *    (stock RTL9617C DTB compatibility; non-FXS boards still exit
+		 *    cleanly with -ENODEV during ZSI SLIC identity detection).
+		 * If the DTB explicitly declares status = "disabled" (e.g. PT1500-H01),
+		 * respect it and do not touch SSP0/ZSI unless force_probe=1.
+		 */
+		if ((!np) || (force_probe && !of_device_is_available(np))) {
+			fallback_pdev = platform_device_register_simple(DRV_NAME, -1, NULL, 0);
+			if (IS_ERR(fallback_pdev)) {
+				ret = PTR_ERR(fallback_pdev);
+				fallback_pdev = NULL;
+				of_node_put(np);
+				platform_driver_unregister(&rtl9617c_fxs_driver);
+				goto err_class;
+			}
+		}
+		of_node_put(np);
+	}
+
+	return 0;
+
+err_class:
+	class_destroy(fxs_class);
+err_chrdev:
+	unregister_chrdev_region(fxs_base_devt, 1);
+	return ret;
+}
+
+static void __exit rtl9617c_fxs_exit(void)
+{
+	if (fallback_pdev)
+		platform_device_unregister(fallback_pdev);
+	platform_driver_unregister(&rtl9617c_fxs_driver);
+	class_destroy(fxs_class);
+	unregister_chrdev_region(fxs_base_devt, 1);
+}
+
+module_init(rtl9617c_fxs_init);
+module_exit(rtl9617c_fxs_exit);
+
+MODULE_LICENSE("GPL");
+MODULE_AUTHOR("ImmortalWrt RTL9617C Contributors");
+MODULE_DESCRIPTION("Realtek RTL9617C native ARM64 ZSI FXS/POTS & ALSA PCM driver (Le9641/Le9643)");
