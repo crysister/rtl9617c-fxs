@@ -71,7 +71,9 @@
 #define PER_SPI_CTRL		0x0c
 #define PER_SPI_TX0		0x10
 #define PER_SPI_RX1		0x28
-#define PER_SPI_INT		0x2c
+#define PER_SPI_IE		0x2c
+#define PER_SPI_INT		0x30
+#define PER_SPI_STAT		0x38
 #define ZSI_SPI_DELAY_US	25
 
 /* DMA_SSP ring parameters: 64 descriptors x 640B = 640ms (10ms / 80 samples per desc) */
@@ -379,9 +381,11 @@ static int per_spi_byte_delay(struct rtl9617c_fxs *fxs, u8 tx, bool is_write,
 	u32 cfg, ctrl;
 	int timeout;
 
-	writel(0x18, fxs->spi + PER_SPI_CLK);	/* 2.5 MHz */
+	writel((readl(fxs->spi + PER_SPI_CLK) & 0xff000000U) | 0x18U,
+	       fxs->spi + PER_SPI_CLK);	/* 2.5 MHz, preserve upper bits [31:24] */
 	writel(0x0f, fxs->spi + PER_SPI_MODE);	/* CPOL=1 CPHA=1 (Mode 3) */
-	writel(1, fxs->spi + PER_SPI_INT);
+	writel(0, fxs->spi + PER_SPI_IE);	/* Polling mode: keep PER_SPI IRQ masked */
+	writel(1, fxs->spi + PER_SPI_INT);	/* W1C any pending PER_SPI status */
 
 	ctrl = readl(fxs->spi + PER_SPI_CTRL);
 	if (ctrl & BIT(0))
@@ -517,19 +521,16 @@ static void ssp0_dma_start(struct rtl9617c_fxs *fxs)
 	writel(0, fxs->dma_ssp + 0x3c);
 
 	/*
-	 * SSP0 clock & frame format:
-	 *   - Le964x ZSI (CTRL0[15:14]=11, bit25=1): 49.152 MHz / 24 = 2.048000 MHz
-	 *     -> BAUDRATE_CTRL = 0x15555555, slots 2..5 & 18..21 (0x003c003c).
-	 *   - PEF31001 PCM (CTRL0[15:14]=01, bits[27:25]=0): 24.576 MHz / 12 = 2.048000 MHz
-	 *     -> BAUDRATE_CTRL = 0x2aaaaaaa, slots 0..3 & 16..19 (0x000f000f),
-	 *        verified bit-for-bit against stock TYFZA1 dsp.img ca_ssp_set_clock/cfg/slots.
+	 * SSP0 clock & frame format (49.152 MHz / 24 = 2.048000 MHz PCLK, 8.000 kHz FSC):
+	 *   CTRL0[27:25] = 1 (BIT(25)) + CTRL0[15:14] = 11 (0xc000) + BAUDRATE_CTRL = 0x15555555.
+	 *   Both Le964x ZSI and PEF31001 DuSLIC-XS require BIT(25) | 0xc000 to drive
+	 *   2.048 MHz PCLK / 8 kHz FSC onto SSP0 pins (verified live on PT1500-H10 & TYFZA1).
+	 *   - Le964x ZSI:   slots 2..5 & 18..21 (0x003c003c)
+	 *   - PEF31001 PCM: slots 0..3 & 16..19 (0x000f000f)
 	 */
 	v = (readl(fxs->ssp0 + 0x18) & ~0x0fff0fffU) | (4U << 16) | (0x7fU << 20) | 0x7fU;
 	writel(v, fxs->ssp0 + 0x18);
-	if (fxs->slic_type == FXS_SLIC_PEF31001)
-		writel(0x2aaaaaaaU, fxs->ssp0 + 0x14);
-	else
-		writel(0x15555555U, fxs->ssp0 + 0x14);
+	writel(0x15555555U, fxs->ssp0 + 0x14);
 	writel(0xfffffffcU, fxs->ssp0 + 0x58);
 
 	v = readl(fxs->ssp0 + 0x0c);
@@ -557,10 +558,7 @@ static void ssp0_dma_start(struct rtl9617c_fxs *fxs)
 
 	v = readl(fxs->ssp0 + 0x04);
 	v &= ~(0x0e000000U | 0xc000U | BIT(3) | BIT(2));
-	if (fxs->slic_type == FXS_SLIC_PEF31001)
-		v |= 0x4000U | 0x03U;
-	else
-		v |= (1U << 25) | 0xc000U | 0x03U;
+	v |= (1U << 25) | 0xc000U | 0x03U;
 	writel(v, fxs->ssp0 + 0x04);
 
 	writel(readl(fxs->dma_ssp + 0x00) | BIT(1), fxs->dma_ssp + 0x00);
@@ -2022,6 +2020,7 @@ static enum fxs_slic_type fxs_parse_slic_type(struct device *dev)
 
 static int fxs_init_pef31001_locked(struct rtl9617c_fxs *fxs)
 {
+	u8 raw_rx[10] = { 0 };
 	u16 rb = 0;
 	int ret;
 
@@ -2031,12 +2030,30 @@ static int fxs_init_pef31001_locked(struct rtl9617c_fxs *fxs)
 	fxs->chip_name = "PEF31001";
 	fxs->dxs_hook_evt = -1;
 
+	/*
+	 * Start SSP0 2.048 MHz PCLK + 8 kHz FSC BEFORE hardware reset & SPI probe:
+	 * PEF31001 DuSLIC-XS has no external crystal on TYFZA1 and clocks its PLL
+	 * and digital/SPI core from the SoC SSP0 PCM clock (matching stock boot
+	 * where dsp.img brings up SSP0 before SLIC_init_dxs probes PER_SPI).
+	 */
+	ssp0_dma_start(fxs);
+	msleep(50);
+
 	dxs_hw_reset(fxs);
 
-	ret = dxs_probe_slic_locked(fxs, 80, &rb);
+	ret = dxs_probe_slic_locked(fxs, 40, &rb, raw_rx);
+	if (ret) {
+		/* Stock SLIC_init_dxs pulses aipc_module_voip_slic_reset() twice */
+		dxs_hw_reset(fxs);
+		ret = dxs_probe_slic_locked(fxs, 40, &rb, raw_rx);
+	}
 	if (ret) {
 		dev_info(fxs->dev,
-			 "no PEF31001 DuSLIC-XS detected on PER_SPI (reg0x06=0x%04x)\n", rb);
+			 "no PEF31001 DuSLIC-XS detected on PER_SPI (reg0x06=0x%04x rx=%*ph "
+			 "mux1=0x%08x gpio2=0x%08x spi_ctrl=0x%08x)\n",
+			 rb, (int)sizeof(raw_rx), raw_rx,
+			 readl(fxs->pinctrl + 0x04), readl(fxs->pinctrl + 0x18),
+			 readl(fxs->spi + PER_SPI_CTRL));
 		return ret;
 	}
 
@@ -2061,10 +2078,6 @@ static int fxs_init_pef31001_locked(struct rtl9617c_fxs *fxs)
 	ret = dxs_calibrate_locked(fxs, 0);
 	if (ret)
 		return ret;
-
-	/* Start SSP0 2.048 MHz PCM clock before configuring PEF31001 PCM interface */
-	ssp0_dma_start(fxs);
-	msleep(20);
 
 	ret = dxs_pcm_if_cfg_locked(fxs);
 	if (ret) {

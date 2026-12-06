@@ -185,14 +185,36 @@ static int dxs_mbox_write_dwords(struct rtl9617c_fxs *fxs, const u32 *words,
 
 /* ---------------- Mailbox Outbox & Command Engine ---------------- */
 
-static void dxs_handle_event_locked(struct rtl9617c_fxs *fxs, u32 w0, u32 w1)
+static int dxs_cmd_write_locked(struct rtl9617c_fxs *fxs, const u32 *cmd,
+				size_t total_dwords);
+
+static void dxs_handle_event_locked(struct rtl9617c_fxs *fxs, u32 w0, u32 w1,
+				    u32 w2)
 {
 	u8 msg_type = (u8)(w0 >> 24);
 	u8 ch = (u8)((w0 >> 16) & 0xff);
 	u8 sub = (u8)((w0 >> 8) & 0xff);
 	u8 evt;
 
-	if (msg_type != 0x09 || sub != 0x24)
+	if (msg_type != 0x09)
+		return;
+
+	/*
+	 * System / command error event (sub == 0xe2, e.g. 0x0900e208):
+	 * Per stock DXS_outbox_handler(), firmware halts command processing
+	 * until CMD_ERR_ACK (0x0600e000) is written to the inbox.
+	 */
+	if (sub == 0xe2) {
+		u32 ack = 0x0600e000U;
+
+		dev_warn_ratelimited(fxs->dev,
+				     "PEF31001 cmd/sys error event (w0=0x%08x err=0x%08x cmd=0x%08x); sending ACK\n",
+				     w0, w1, w2);
+		dxs_cmd_write_locked(fxs, &ack, 1);
+		return;
+	}
+
+	if (sub != 0x24)
 		return;
 	if (ch != 0)
 		return;
@@ -260,6 +282,9 @@ static int dxs_drain_outbox_locked(struct rtl9617c_fxs *fxs, u32 *resp_buf,
 		return ret;
 
 	n_dw = n_u16 / 2;
+	dev_dbg(fxs->dev, "PEF31001 outbox: n_u16=%u raw0..3=%04x %04x %04x %04x\n",
+		n_u16, raw[0], n_u16 > 1 ? raw[1] : 0,
+		n_u16 > 2 ? raw[2] : 0, n_u16 > 3 ? raw[3] : 0);
 	while (pos < n_dw) {
 		u32 w0 = ((u32)raw[pos * 2] << 16) | raw[pos * 2 + 1];
 		u8 payload_bytes = (u8)(w0 & 0xff);
@@ -272,7 +297,9 @@ static int dxs_drain_outbox_locked(struct rtl9617c_fxs *fxs, u32 *resp_buf,
 		if (msg_type == 0x09) {
 			u32 w1 = (pkt_dw >= 2) ?
 				(((u32)raw[(pos + 1) * 2] << 16) | raw[(pos + 1) * 2 + 1]) : 0;
-			dxs_handle_event_locked(fxs, w0, w1);
+			u32 w2 = (pkt_dw >= 3) ?
+				(((u32)raw[(pos + 2) * 2] << 16) | raw[(pos + 2) * 2 + 1]) : 0;
+			dxs_handle_event_locked(fxs, w0, w1, w2);
 		} else if ((msg_type & 0x80) && resp_buf && resp_dwords && *resp_dwords == 0) {
 			size_t copy_dw = min(pkt_dw, resp_max_dwords);
 			size_t k;
@@ -348,9 +375,22 @@ static int dxs_cmd_read_locked(struct rtl9617c_fxs *fxs, u32 header,
 		ret = dxs_drain_outbox_locked(fxs, resp, resp_dwords, &got);
 		if (ret)
 			return ret;
-		if (got >= resp_dwords)
+		if (got > 0) {
+			if (got >= resp_dwords)
+				return 0;
+			dev_warn(fxs->dev,
+				 "PEF31001 cmd_read 0x%08x short reply (%zu/%zu dwords, w0=0x%08x)\n",
+				 hdr, got, resp_dwords, resp[0]);
 			return 0;
+		}
 		usleep_range(500, 1000);
+	}
+	{
+		u16 st = 0;
+
+		dxs_reg_read(fxs, DXS_REG_MBOX_STAT, &st);
+		dev_err(fxs->dev, "PEF31001 cmd_read 0x%08x timeout (mbox_stat=0x%04x got=%zu)\n",
+			hdr, st, got);
 	}
 	return -ETIMEDOUT;
 }
@@ -375,8 +415,11 @@ static void dxs_hw_reset(struct rtl9617c_fxs *fxs)
 	msleep(50);
 }
 
-static int dxs_probe_slic_locked(struct rtl9617c_fxs *fxs, int max_retries, u16 *last_rb)
+static int dxs_probe_slic_locked(struct rtl9617c_fxs *fxs, int max_retries,
+				 u16 *last_rb, u8 raw_rx_out[10])
 {
+	u8 tx_rd[2] = { DXS_SPI_CMD_READ, DXS_REG_CTRL };
+	u8 rx[10] = { 0 };
 	u16 rb = 0;
 	int i, ret;
 
@@ -384,18 +427,23 @@ static int dxs_probe_slic_locked(struct rtl9617c_fxs *fxs, int max_retries, u16 
 		ret = dxs_reg_write(fxs, DXS_REG_CTRL, 0x0006);
 		if (ret)
 			return ret;
-		ret = dxs_reg_read(fxs, DXS_REG_CTRL, &rb);
+		ret = dxs_spi_xfer(fxs, tx_rd, sizeof(tx_rd), rx, sizeof(rx));
 		if (ret)
 			return ret;
+		rb = ((u16)rx[1] << 8) | rx[2];
 		if (rb == 0x0006) {
 			if (last_rb)
 				*last_rb = rb;
+			if (raw_rx_out)
+				memcpy(raw_rx_out, rx, sizeof(rx));
 			return 0;
 		}
 		msleep(5);
 	}
 	if (last_rb)
 		*last_rb = rb;
+	if (raw_rx_out)
+		memcpy(raw_rx_out, rx, sizeof(rx));
 	return -ENODEV;
 }
 
@@ -623,8 +671,10 @@ static int dxs_load_firmware_locked(struct rtl9617c_fxs *fxs, const char *fw_nam
 	fxs->dxs_fw_maj = maj;
 	fxs->dxs_fw_min = min;
 	fxs->dxs_fw_step = step;
-	dev_info(fxs->dev, "PEF31001 patched FW running: rev=%u fw=%u.%u.%u (patch %u B)\n",
-		 rom_rev, maj, min, step, img_sz);
+	fxs->num_ch = bit40 ? 1 : 2;
+	fxs->chip_name = bit40 ? "PEF31001" : "PEF31002";
+	dev_info(fxs->dev, "%s patched FW running: rev=%u ch=%u fw=%u.%u.%u (patch %u B)\n",
+		 fxs->chip_name, rom_rev, fxs->num_ch, maj, min, step, img_sz);
 
 out_rel:
 	release_firmware(fw);
@@ -641,8 +691,10 @@ use_rom:
 	fxs->dxs_fw_maj = maj;
 	fxs->dxs_fw_min = min;
 	fxs->dxs_fw_step = step;
-	dev_info(fxs->dev, "PEF31001 running built-in Mask ROM: rev=%u fw=%u.%u.%u (blob-free)\n",
-		 rom_rev, maj, min, step);
+	fxs->num_ch = bit40 ? 1 : 2;
+	fxs->chip_name = bit40 ? "PEF31001" : "PEF31002";
+	dev_info(fxs->dev, "%s running built-in Mask ROM: rev=%u ch=%u fw=%u.%u.%u (blob-free)\n",
+		 fxs->chip_name, rom_rev, fxs->num_ch, maj, min, step);
 	return 0;
 }
 
@@ -656,10 +708,13 @@ static int dxs_fw_init_locked(struct rtl9617c_fxs *fxs)
 	if (ret)
 		return ret;
 
-	/* Channel count reported in capabilities; PEF31001 has 2 silicon channels (1 wired on TYFZA1) */
-	fxs->num_ch = (u8)((caps[1] >> 16) & 0x0f);
-	if (fxs->num_ch == 0 || fxs->num_ch > 4)
-		fxs->num_ch = 2;
+	/*
+	 * Channel count is already determined from version bit40 in
+	 * dxs_load_firmware_locked() (matching stock DXS_TAPI_LL_FW_Init:
+	 * bit40 == 1 -> PEF31001 1-ch, bit40 == 0 -> PEF31002 2-ch).
+	 */
+	if (fxs->num_ch == 0 || fxs->num_ch > 2)
+		fxs->num_ch = 1;
 
 	return dxs_cmd_write_locked(fxs, cfg, 2);
 }
@@ -949,29 +1004,39 @@ static int dxs_apply_builtin_ib12_r600_locked(struct rtl9617c_fxs *fxs, u8 ch)
 	ret = dxs_write_cram_words_locked(fxs, ch, false, 0x0000,
 					  dxs_cram_main_r600,
 					  ARRAY_SIZE(dxs_cram_main_r600));
-	if (ret)
+	if (ret) {
+		dev_err(fxs->dev, "PEF31001 CRAM main write failed (%d)\n", ret);
 		return ret;
+	}
 
 	ret = dxs_write_cram_words_locked(fxs, ch, true, 0x0000,
 					  dxs_cram_ext_r600,
 					  ARRAY_SIZE(dxs_cram_ext_r600));
-	if (ret)
+	if (ret) {
+		dev_err(fxs->dev, "PEF31001 CRAM ext write failed (%d)\n", ret);
 		return ret;
+	}
 
 	ret = dxs_bbd_ring_locked(fxs, ch, dxs_ring_cfg_r600,
 				  sizeof(dxs_ring_cfg_r600));
-	if (ret)
+	if (ret) {
+		dev_err(fxs->dev, "PEF31001 ring cfg failed (%d)\n", ret);
 		return ret;
+	}
 
 	ret = dxs_bbd_dcfeed_locked(fxs, ch, 4, dxs_basic_cfg_r600,
 				    sizeof(dxs_basic_cfg_r600));
-	if (ret)
+	if (ret) {
+		dev_err(fxs->dev, "PEF31001 dcfeed cfg failed (%d)\n", ret);
 		return ret;
+	}
 
 	ret = dxs_bbd_dcdc_locked(fxs, ch, dxs_dcdc_cfg_ib12,
 				  sizeof(dxs_dcdc_cfg_ib12));
-	if (ret)
+	if (ret) {
+		dev_err(fxs->dev, "PEF31001 dcdc cfg failed (%d)\n", ret);
 		return ret;
+	}
 
 	dev_info(fxs->dev, "PEF31001 CH%u configured with built-in IB12/600R tables (blob-free)\n",
 		 ch);
