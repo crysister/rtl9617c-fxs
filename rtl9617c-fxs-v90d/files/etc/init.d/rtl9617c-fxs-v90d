@@ -26,7 +26,6 @@ ensure_lan_ppp_firewall() {
 }
 
 start_service() {
-	[ -c /dev/fxs0 ] || return 0
 	[ -x "$BIN" ] || return 0
 
 	config_load "$CONF"
@@ -36,6 +35,15 @@ start_service() {
 
 	config_get_bool enabled main enabled 0
 	[ "$enabled" -eq 1 ] || return 0
+
+	if [ ! -c /dev/fxs0 ] && [ -d /sys/bus/platform/drivers/rtl9617c-fxs ]; then
+		local _i=0
+		while [ ! -c /dev/fxs0 ] && [ $_i -lt 10 ]; do
+			sleep 1
+			_i=$((_i + 1))
+		done
+	fi
+	[ -c /dev/fxs0 ] || return 0
 
 	config_get dial_tone main dial_tone 'us_dial'
 	config_get ac_profile main ac_profile '600r'

@@ -264,6 +264,10 @@ static int dxs_drain_outbox_locked(struct rtl9617c_fxs *fxs, u32 *resp_buf,
 	if (ret)
 		return ret;
 
+	fxs->dxs_last_mbox_stat = mbox_stat;
+	if (mbox_stat == 0x0000 || mbox_stat == 0xffff)
+		return 0;
+
 	n_u16 = (u8)(mbox_stat >> 8);
 	if (n_u16 == 0)
 		return 0;
