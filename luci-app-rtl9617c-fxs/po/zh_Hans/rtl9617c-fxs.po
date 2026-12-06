@@ -9,6 +9,12 @@ msgstr "FXS 电话口与拨号"
 msgid "RTL9617C FXS Telephony & Modem"
 msgstr "RTL9617C FXS 电话口管理"
 
+msgid "Native ARM64 SLIC management (Le9641/Le9643 ZSI & PEF31001 PCM) with optional retro 56k V.92/V.90 dial-up PPP server"
+msgstr "原生 ARM64 语音口驱动管理（Le9641/Le9643 ZSI 与 PEF31001 PCM），预留真实语音/VoIP基础并支持可选复古 56k 拨号入网"
+
+msgid "Native ARM64 PCM SLIC management (MaxLinear/Infineon PEF31001 DuSLIC-XS, blob-free Mask ROM) with optional retro 56k V.92/V.90 dial-up PPP server"
+msgstr "原生 ARM64 PCM 语音口驱动管理（PEF31001 DuSLIC-XS，零闭源内置 Mask ROM），支持真实语音/VoIP 与可选复古 56k 拨号入网"
+
 msgid "Native ARM64 ZSI SLIC management (Le9641/Le9643) with optional retro 56k V.92/V.90 dial-up PPP server"
 msgstr "原生 ARM64 ZSI 语音口驱动管理（Le9641/Le9643），预留真实语音/VoIP基础并支持可选复古 56k 拨号入网"
 
@@ -38,6 +44,12 @@ msgstr "56k 复古拨号入网（可选）"
 
 msgid "SLIC Line Configuration (VoIP / Handset / Modem Base)"
 msgstr "SLIC 线路参数（VoIP / 座机 / 调制解调器基础层）"
+
+msgid "Native ARM64 SLIC driver (Microsemi Le9641/Le9643 ZSI or MaxLinear PEF31001 PCM). Exposes /dev/fxs0 (8 kHz S16_LE PCM + ioctl) and ALSA hw:0,0 for real-world VoIP/SIP (Asterisk, PJSIP, FreeSWITCH) or analog handsets without using MIPS PE0/PE1."
+msgstr "原生 ARM64 语音驱动（支持 Le9641/Le9643 ZSI 与 PEF31001 PCM），提供 /dev/fxs0（8 kHz S16_LE PCM + ioctl）和标准 ALSA hw:0,0 声卡，供 VoIP/座机或 56k 调制解调器使用，完全不占用 MIPS PE0/PE1 协处理器。"
+
+msgid "Native ARM64 PCM driver for MaxLinear/Infineon PEF31001 (built-in Mask ROM + open-source IB12/600Ω tables). Exposes /dev/fxs0 (8 kHz S16_LE PCM + ioctl) and ALSA hw:0,0 for VoIP/SIP, analog handsets, or 56k modems without using MIPS PE0/PE1."
+msgstr "原生 ARM64 PCM 驱动 MaxLinear/Infineon PEF31001（内置 Mask ROM + 开源 IB12/600Ω 参数表，零闭源固件），提供 /dev/fxs0（8 kHz S16_LE PCM + ioctl）与标准 ALSA hw:0,0 声卡，供 VoIP/座机或 56k 调制解调器使用，完全不占用 MIPS PE0/PE1 协处理器。"
 
 msgid "Native ARM64 ZSI driver for Microsemi Le9641/Le9643. Exposes /dev/fxs0 (8 kHz S16_LE PCM + ioctl) and ALSA hw:0,0 for real-world VoIP/SIP (Asterisk, PJSIP, FreeSWITCH) or analog handsets without using MIPS PE0/PE1."
 msgstr "原生 ARM64 驱动 Microsemi Le9641/Le9643，提供 /dev/fxs0（8 kHz S16_LE PCM + ioctl）和标准 ALSA hw:0,0 声卡，供 Asterisk / PJSIP / FreeSWITCH 等现实 VoIP/座机业务使用，完全不占用 MIPS PE0/PE1 协处理器。"
@@ -99,6 +111,9 @@ msgstr "FXS 硬件参数应用失败。"
 msgid "Line Diagnostics & Self-Test"
 msgstr "线路诊断与硬件自检"
 
+msgid "Test physical RJ11 ringing, audio tones, and bit-exact hardware PCM loopback."
+msgstr "测试 RJ11 实体振铃、线路信号音以及硬件 PCM 总线 100% 比特精确环回。"
+
 msgid "Test physical RJ11 ringing, audio tones, and bit-exact ZSI hardware PCM loopback."
 msgstr "测试 RJ11 实体振铃、线路信号音以及 ZSI 总线 100% 比特精确环回。"
 
@@ -138,8 +153,17 @@ msgstr "1000 Hz 校准音"
 msgid "Play Tone"
 msgstr "播放测试音"
 
+msgid "Hardware Loopback Self-Test"
+msgstr "硬件环回自检"
+
+msgid "PCM Loopback Self-Test"
+msgstr "PCM 硬件环回自检"
+
 msgid "ZSI Loopback Self-Test"
 msgstr "ZSI 硬件环回自检"
+
+msgid "Running 1-second bit-exact hardware PCM loopback test..."
+msgstr "正在执行 1 秒硬件 PCM 环回校验..."
 
 msgid "Running 1-second bit-exact ZSI hardware loopback test..."
 msgstr "正在执行 1 秒 ZSI 硬件环回校验..."

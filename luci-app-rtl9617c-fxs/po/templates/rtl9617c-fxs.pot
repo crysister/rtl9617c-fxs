@@ -7,6 +7,12 @@ msgstr ""
 msgid "RTL9617C FXS Telephony & Modem"
 msgstr ""
 
+msgid "Native ARM64 SLIC management (Le9641/Le9643 ZSI & PEF31001 PCM) with optional retro 56k V.92/V.90 dial-up PPP server"
+msgstr ""
+
+msgid "Native ARM64 PCM SLIC management (MaxLinear/Infineon PEF31001 DuSLIC-XS, blob-free Mask ROM) with optional retro 56k V.92/V.90 dial-up PPP server"
+msgstr ""
+
 msgid "Native ARM64 ZSI SLIC management (Le9641/Le9643) with optional retro 56k V.92/V.90 dial-up PPP server"
 msgstr ""
 
@@ -62,6 +68,12 @@ msgid "Stop Ring / Tone"
 msgstr ""
 
 msgid "Play Tone"
+msgstr ""
+
+msgid "Hardware Loopback Self-Test"
+msgstr ""
+
+msgid "PCM Loopback Self-Test"
 msgstr ""
 
 msgid "ZSI Loopback Self-Test"

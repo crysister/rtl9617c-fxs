@@ -71,10 +71,25 @@ return view.extend({
 			wave: new Float32Array(320)
 		};
 
-		/* Header badges */
+		/* Header badges & dynamic chip description nodes */
 		var badgeHw = E('span', { class: 'fx-pill' }, '-');
 		var badgeHook = E('span', { class: 'fx-pill' }, '-');
 		var badgePe = E('span', { class: 'fx-pill accent' }, _('PE0/PE1 100% Free'));
+		var headerSub = E('p', { class: 'fx-sub' }, _('Native ARM64 SLIC management (Le9641/Le9643 ZSI & PEF31001 PCM) with optional retro 56k V.92/V.90 dial-up PPP server'));
+		var hwDesc = E('p', { class: 'fx-desc' }, _('Native ARM64 SLIC driver (Microsemi Le9641/Le9643 ZSI or MaxLinear PEF31001 PCM). Exposes /dev/fxs0 (8 kHz S16_LE PCM + ioctl) and ALSA hw:0,0 for real-world VoIP/SIP (Asterisk, PJSIP, FreeSWITCH) or analog handsets without using MIPS PE0/PE1.'));
+		var diagDesc = E('p', { class: 'fx-desc' }, _('Test physical RJ11 ringing, audio tones, and bit-exact hardware PCM loopback.'));
+		var btnLoopback = E('button', {
+			type: 'button',
+			class: 'fx-btn primary',
+			click: function() {
+				diagOut.className = 'fx-log';
+				diagOut.textContent = _('Running 1-second bit-exact hardware PCM loopback test...');
+				callSelftest().then(function(r) {
+					diagOut.textContent = (r && r.output) ? r.output : _('No output');
+					return callStatus().then(updateUI);
+				});
+			}
+		}, '⚡ ' + _('Hardware Loopback Self-Test'));
 
 		/* KPI value nodes */
 		var kpiChip = E('div', { class: 'v' }, '-');
@@ -320,7 +335,7 @@ return view.extend({
 		/* Populate Hardware panel */
 		panelHw.appendChild(E('div', { class: 'fx-card' }, [
 			E('h3', {}, _('SLIC Line Configuration (VoIP / Handset / Modem Base)')),
-			E('p', { class: 'fx-desc' }, _('Native ARM64 ZSI driver for Microsemi Le9641/Le9643. Exposes /dev/fxs0 (8 kHz S16_LE PCM + ioctl) and ALSA hw:0,0 for real-world VoIP/SIP (Asterisk, PJSIP, FreeSWITCH) or analog handsets without using MIPS PE0/PE1.')),
+			hwDesc,
 			E('div', { class: 'fx-form-grid' }, [
 				E('div', { class: 'fx-field' }, [E('label', {}, _('AC Impedance Profile')), selHwAc]),
 				E('div', { class: 'fx-field' }, [E('label', {}, _('High-Pass Filter (HPF)')), selHwHpf]),
@@ -344,7 +359,7 @@ return view.extend({
 
 		panelHw.appendChild(E('div', { class: 'fx-card' }, [
 			E('h3', {}, _('Line Diagnostics & Self-Test')),
-			E('p', { class: 'fx-desc' }, _('Test physical RJ11 ringing, audio tones, and bit-exact ZSI hardware PCM loopback.')),
+			diagDesc,
 			E('div', { class: 'fx-actions' }, [
 				E('button', {
 					type: 'button',
@@ -375,18 +390,7 @@ return view.extend({
 						});
 					}
 				}, '🎵 ' + _('Play Tone')),
-				E('button', {
-					type: 'button',
-					class: 'fx-btn primary',
-					click: function() {
-						diagOut.className = 'fx-log';
-						diagOut.textContent = _('Running 1-second bit-exact ZSI hardware loopback test...');
-						callSelftest().then(function(r) {
-							diagOut.textContent = (r && r.output) ? r.output : _('No output');
-							return callStatus().then(updateUI);
-						});
-					}
-				}, '⚡ ' + _('ZSI Loopback Self-Test'))
+				btnLoopback
 			]),
 			diagOut
 		]));
@@ -534,8 +538,21 @@ return view.extend({
 				badgeHook.className = s.hook ? 'fx-pill accent' : 'fx-pill';
 				badgeHook.textContent = s.hook ? _('OFF-HOOK') : _('ON-HOOK');
 
-				kpiChip.textContent = s.chip || 'Le964x';
-				kpiChipSub.textContent = 'RCN=' + s.rcn + ' PCN=' + s.pcn + ' (' + s.channels + 'ch ZSI)';
+				var isDxs = String(s.chip || '').indexOf('PEF3100') === 0;
+				kpiChip.textContent = s.chip || 'SLIC';
+				if (isDxs) {
+					var pcnNum = parseInt(s.pcn || '0', 16) || 0;
+					var fwStr = ((pcnNum >> 4) & 0x0f) + '.' + (pcnNum & 0x0f);
+					kpiChipSub.textContent = 'rev=' + s.rcn + ' FW=' + fwStr + ' (' + s.channels + 'ch PCM)';
+					headerSub.textContent = _('Native ARM64 PCM SLIC management (MaxLinear/Infineon PEF31001 DuSLIC-XS, blob-free Mask ROM) with optional retro 56k V.92/V.90 dial-up PPP server');
+					hwDesc.textContent = _('Native ARM64 PCM driver for MaxLinear/Infineon PEF31001 (built-in Mask ROM + open-source IB12/600Ω tables). Exposes /dev/fxs0 (8 kHz S16_LE PCM + ioctl) and ALSA hw:0,0 for VoIP/SIP, analog handsets, or 56k modems without using MIPS PE0/PE1.');
+					btnLoopback.textContent = '⚡ ' + _('PCM Loopback Self-Test');
+				} else {
+					kpiChipSub.textContent = 'RCN=' + s.rcn + ' PCN=' + s.pcn + ' (' + s.channels + 'ch ZSI)';
+					headerSub.textContent = _('Native ARM64 ZSI SLIC management (Le9641/Le9643) with optional retro 56k V.92/V.90 dial-up PPP server');
+					hwDesc.textContent = _('Native ARM64 ZSI driver for Microsemi Le9641/Le9643. Exposes /dev/fxs0 (8 kHz S16_LE PCM + ioctl) and ALSA hw:0,0 for real-world VoIP/SIP (Asterisk, PJSIP, FreeSWITCH) or analog handsets without using MIPS PE0/PE1.');
+					btnLoopback.textContent = '⚡ ' + _('ZSI Loopback Self-Test');
+				}
 				kpiState.textContent = String(s.state || '-').toUpperCase();
 				kpiStateSub.textContent = 'hw=' + s.hw_state + ' sw=' + s.swctrl + ' tone=' + s.tone;
 				kpiFrames.textContent = String(s.rx_frames || 0);
@@ -604,7 +621,7 @@ return view.extend({
 					E('h2', { class: 'fx-title' }, [
 						E('span', {}, _('RTL9617C FXS Telephony & Modem'))
 					]),
-					E('p', { class: 'fx-sub' }, _('Native ARM64 ZSI SLIC management (Le9641/Le9643) with optional retro 56k V.92/V.90 dial-up PPP server'))
+					headerSub
 				]),
 				E('div', { class: 'fx-badges' }, [badgeHw, badgeHook, badgePe])
 			]),
