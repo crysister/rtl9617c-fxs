@@ -1,10 +1,11 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /*
- * Realtek RTL9617C (Taurus) Native ARM64 ZSI FXS/POTS & Modem PCM Driver
+ * Realtek RTL9617C (Taurus) Native ARM64 ZSI / PCM FXS/POTS & Modem Driver
  *
- * Directly drives Cortina SSP0 + DMA_SSP + PER_SPI (ZSI bridge) and
- * Microsemi/Microchip miSLIC Tracking Buck-Boost FXS codecs (Le9641PQC,
- * Le9643ZZ) natively from ARM64 Linux — keeping MIPS PE0/PE1 100% free
+ * Directly drives Cortina SSP0 + DMA_SSP + PER_SPI and:
+ *   - Microsemi/Microchip miSLIC ZSI FXS codecs (Le9641PQC, Le9643ZZ)
+ *   - MaxLinear/Infineon DuSLIC-XS SPI+PCM FXS codecs (PEF31001)
+ * natively from ARM64 Linux — keeping MIPS PE0/PE1 100% free
  * for network offload (rtl9617c-pe-offload / WFO).
  *
  * Exposes:
@@ -14,7 +15,8 @@
  *                                  HPF bypass, hardware loopback, real-time stats
  *   4. LED trigger "fxs0"        - Binds cleanly to LED_FXS gpio-led
  *
- * Verified live on Youhua PT1500-H10 (Le9641PQC, RCN=0x08 PCN=0x49, 1-ch ZSI).
+ * Verified live on Youhua PT1500-H10 (Le9641PQC, RCN=0x08 PCN=0x49, 1-ch ZSI)
+ * and Tianyi TYFZA1 (PEF31001 DuSLIC-XS, SPI + 2.048 MHz 16-bit PCM).
  * Gracefully detects non-FXS boards (e.g. Youhua PT1500-H01) and exits with
  * -ENODEV without leaving SSP0/DMA running or creating bogus devices.
  */
@@ -40,6 +42,7 @@
 #include <linux/leds.h>
 #include <linux/slab.h>
 #include <linux/ioctl.h>
+#include <linux/gpio/consumer.h>
 
 #if IS_ENABLED(CONFIG_SND_PCM)
 #include <sound/core.h>
@@ -193,6 +196,12 @@ enum fxs_tone_mode {
 	FXS_TONE_1KHZ     = 7,	/* 1000 Hz continuous calibration tone */
 };
 
+enum fxs_slic_type {
+	FXS_SLIC_AUTO = 0,
+	FXS_SLIC_LE964X = 1,
+	FXS_SLIC_PEF31001 = 2,
+};
+
 enum fxs_ring_mode {
 	FXS_RING_OFF      = 0,
 	FXS_RING_CADENCE  = 1,	/* China PSTN: 1000ms ON / 4000ms OFF, auto ring-trip */
@@ -239,11 +248,20 @@ struct rtl9617c_fxs {
 	u32 sw_tx_wp;
 	bool dma_running;
 
-	/* SLIC identity */
+	/* SLIC identity & bus type */
+	enum fxs_slic_type slic_type;
+	u32 pcm_subslot;
+	struct gpio_desc *reset_gpio;
 	u8 rcn;
 	u8 pcn;
 	u8 num_ch;
 	const char *chip_name;
+	u8 dxs_fw_maj;
+	u8 dxs_fw_min;
+	u8 dxs_fw_step;
+	bool dxs_opmode_changed;
+	int dxs_hook_evt;
+	u32 dxs_fault_evt;
 
 	/* Control state (protected by spi_lock) */
 	struct mutex spi_lock;
@@ -309,7 +327,23 @@ struct rtl9617c_fxs {
 
 static bool force_probe;
 module_param(force_probe, bool, 0444);
-MODULE_PARM_DESC(force_probe, "Probe ZSI SLIC even without a Device Tree node");
+MODULE_PARM_DESC(force_probe, "Probe SLIC even without a Device Tree node");
+
+static char *slic_type_param = "";
+module_param_named(slic_type, slic_type_param, charp, 0444);
+MODULE_PARM_DESC(slic_type, "Override SLIC type: auto, le964x, pef31001");
+
+static char *dxs_fw_name = "";
+module_param(dxs_fw_name, charp, 0444);
+MODULE_PARM_DESC(dxs_fw_name, "Optional DuSLIC-XS PEF31001 microcode patch in /lib/firmware[/dxs] (empty = built-in Mask ROM)");
+
+static char *dxs_bbd_name = "";
+module_param(dxs_bbd_name, charp, 0444);
+MODULE_PARM_DESC(dxs_bbd_name, "Optional DuSLIC-XS PEF31001 BBD override in /lib/firmware[/dxs] (empty = built-in IB12/600R tables)");
+
+static int dxs_subslot = -1;
+module_param(dxs_subslot, int, 0444);
+MODULE_PARM_DESC(dxs_subslot, "Override PEF31001 SSP0 DMA subslot (0..3, default 1 = TS2)");
 
 static struct class *fxs_class;
 static dev_t fxs_base_devt;
@@ -337,15 +371,16 @@ static inline u32 fifo_space(const struct pcm_fifo *f)
 	return PCM_FIFO_MASK - fifo_count(f);
 }
 
-/* ---------------- PER_SPI ZSI MPI Low-Level Bus ---------------- */
+/* ---------------- PER_SPI Low-Level Bus ---------------- */
 
-static int per_spi_byte(struct rtl9617c_fxs *fxs, u8 tx, bool is_write, u8 *rx)
+static int per_spi_byte_delay(struct rtl9617c_fxs *fxs, u8 tx, bool is_write,
+			      u8 *rx, unsigned int delay_us)
 {
 	u32 cfg, ctrl;
 	int timeout;
 
 	writel(0x18, fxs->spi + PER_SPI_CLK);	/* 2.5 MHz */
-	writel(0x0f, fxs->spi + PER_SPI_MODE);	/* CPOL=1 CPHA=1 ZSI */
+	writel(0x0f, fxs->spi + PER_SPI_MODE);	/* CPOL=1 CPHA=1 (Mode 3) */
 	writel(1, fxs->spi + PER_SPI_INT);
 
 	ctrl = readl(fxs->spi + PER_SPI_CTRL);
@@ -367,13 +402,21 @@ static int per_spi_byte(struct rtl9617c_fxs *fxs, u8 tx, bool is_write, u8 *rx)
 			writel(ctrl, fxs->spi + PER_SPI_CTRL);
 			if (rx)
 				*rx = (u8)(r1 & 0xff);
-			udelay(ZSI_SPI_DELAY_US);
+			if (delay_us)
+				udelay(delay_us);
 			return 0;
 		}
 		udelay(1);
 	}
 	return -ETIMEDOUT;
 }
+
+static int per_spi_byte(struct rtl9617c_fxs *fxs, u8 tx, bool is_write, u8 *rx)
+{
+	return per_spi_byte_delay(fxs, tx, is_write, rx, ZSI_SPI_DELAY_US);
+}
+
+#include "dxs-pef31001.h"
 
 static void vp_mpi_nops(struct rtl9617c_fxs *fxs, int count)
 {
@@ -473,10 +516,20 @@ static void ssp0_dma_start(struct rtl9617c_fxs *fxs)
 	writel(0, fxs->dma_ssp + 0x34);
 	writel(0, fxs->dma_ssp + 0x3c);
 
-	/* SSP0: 49.152 MHz / 24 = 2.048000 MHz ZSI (exact 8000.000 Hz PCM) */
+	/*
+	 * SSP0 clock & frame format:
+	 *   - Le964x ZSI (CTRL0[15:14]=11, bit25=1): 49.152 MHz / 24 = 2.048000 MHz
+	 *     -> BAUDRATE_CTRL = 0x15555555, slots 2..5 & 18..21 (0x003c003c).
+	 *   - PEF31001 PCM (CTRL0[15:14]=01, bits[27:25]=0): 24.576 MHz / 12 = 2.048000 MHz
+	 *     -> BAUDRATE_CTRL = 0x2aaaaaaa, slots 0..3 & 16..19 (0x000f000f),
+	 *        verified bit-for-bit against stock TYFZA1 dsp.img ca_ssp_set_clock/cfg/slots.
+	 */
 	v = (readl(fxs->ssp0 + 0x18) & ~0x0fff0fffU) | (4U << 16) | (0x7fU << 20) | 0x7fU;
 	writel(v, fxs->ssp0 + 0x18);
-	writel(0x15555555U, fxs->ssp0 + 0x14);
+	if (fxs->slic_type == FXS_SLIC_PEF31001)
+		writel(0x2aaaaaaaU, fxs->ssp0 + 0x14);
+	else
+		writel(0x15555555U, fxs->ssp0 + 0x14);
 	writel(0xfffffffcU, fxs->ssp0 + 0x58);
 
 	v = readl(fxs->ssp0 + 0x0c);
@@ -486,12 +539,13 @@ static void ssp0_dma_start(struct rtl9617c_fxs *fxs)
 
 	writel((1U << 28) | (31U << 16) | (7U << 12) | 7U, fxs->ssp0 + 0x10);
 
-	/* 4 x 16-bit slots (slots 2,3,4,5 and 18,19,20,21 => 640B / 10ms, 128B aligned) */
-	writel(0x003c003cU, fxs->ssp0 + 0x28);
+	/* 4 x 16-bit slots => 640B / 10ms, 128B aligned */
+	v = (fxs->slic_type == FXS_SLIC_PEF31001) ? 0x000f000fU : 0x003c003cU;
+	writel(v, fxs->ssp0 + 0x28);
 	writel(0, fxs->ssp0 + 0x2c);
 	writel(0, fxs->ssp0 + 0x30);
 	writel(0, fxs->ssp0 + 0x34);
-	writel(0x003c003cU, fxs->ssp0 + 0x38);
+	writel(v, fxs->ssp0 + 0x38);
 	writel(0, fxs->ssp0 + 0x3c);
 	writel(0, fxs->ssp0 + 0x40);
 	writel(0, fxs->ssp0 + 0x44);
@@ -503,7 +557,10 @@ static void ssp0_dma_start(struct rtl9617c_fxs *fxs)
 
 	v = readl(fxs->ssp0 + 0x04);
 	v &= ~(0x0e000000U | 0xc000U | BIT(3) | BIT(2));
-	v |= (1U << 25) | 0xc000U | 0x03U;
+	if (fxs->slic_type == FXS_SLIC_PEF31001)
+		v |= 0x4000U | 0x03U;
+	else
+		v |= (1U << 25) | 0xc000U | 0x03U;
 	writel(v, fxs->ssp0 + 0x04);
 
 	writel(readl(fxs->dma_ssp + 0x00) | BIT(1), fxs->dma_ssp + 0x00);
@@ -603,6 +660,9 @@ static void fxs_apply_opcond_locked(struct rtl9617c_fxs *fxs)
 {
 	u8 val = VP886_OPCOND_NORMAL;
 
+	if (fxs->slic_type == FXS_SLIC_PEF31001)
+		return;
+
 	if (fxs->loopback)
 		val |= VP886_OPCOND_LOOPBACK;
 	if (!fxs->highpass)
@@ -642,6 +702,8 @@ static void fxs_apply_ac_profile_locked(struct rtl9617c_fxs *fxs, enum fxs_ac_pr
 	static const u8 biir[2]        = { 0x2e, 0x01 };
 
 	fxs->ac_profile = prof;
+	if (fxs->slic_type == FXS_SLIC_PEF31001)
+		return;
 
 	if (prof == FXS_AC_CN) {
 		vp_mpi_write(fxs, 0x01, VP886_R_DISN_WR,   disn_cn,  sizeof(disn_cn));
@@ -692,6 +754,34 @@ static void fxs_apply_hw_state_locked(struct rtl9617c_fxs *fxs, enum fxs_line_st
 	enum fxs_line_state prev = fxs->line_state;
 	u8 reg;
 
+	if (fxs->slic_type == FXS_SLIC_PEF31001) {
+		switch (st) {
+		case FXS_ST_DISCONNECT:
+			reg = DXS_OPMODE_DISCONNECT;
+			break;
+		case FXS_ST_STANDBY:
+			reg = DXS_OPMODE_STANDBY;
+			break;
+		case FXS_ST_ACTIVE:
+			reg = DXS_OPMODE_ACTIVE;
+			break;
+		case FXS_ST_POLREV:
+			reg = DXS_OPMODE_POLREV;
+			break;
+		case FXS_ST_RING:
+			reg = DXS_OPMODE_RING;
+			break;
+		default:
+			reg = DXS_OPMODE_STANDBY;
+			st = FXS_ST_STANDBY;
+			break;
+		}
+		dxs_set_opmode_locked(fxs, 0, reg, 0);
+		fxs->line_state = st;
+		fxs_update_led_locked(fxs);
+		return;
+	}
+
 	switch (st) {
 	case FXS_ST_DISCONNECT:
 		reg = VP886_STATE_DISCONNECT;
@@ -729,6 +819,16 @@ static void fxs_apply_loopback_locked(struct rtl9617c_fxs *fxs, bool enable)
 	static const u8 icr4_off[4] = { 0x00, 0x00, 0x00, 0x00 };
 
 	fxs->loopback = enable;
+	if (fxs->slic_type == FXS_SLIC_PEF31001) {
+		if (enable && fxs->line_state != FXS_ST_ACTIVE &&
+		    fxs->line_state != FXS_ST_POLREV) {
+			fxs_apply_hw_state_locked(fxs, FXS_ST_ACTIVE);
+			msleep(20);
+		}
+		dxs_set_test_loop_locked(fxs, 0, enable);
+		return;
+	}
+
 	if (enable) {
 		vp_mpi_w1(fxs, 0x01, VP886_R_OPFUNC_WR, VP886_OPFUNC_LINEAR);
 		vp_mpi_write(fxs, 0x01, VP886_R_ICR4_WR, icr4_ts, 4);
@@ -792,6 +892,16 @@ static void fxs_init_slic_locked(struct rtl9617c_fxs *fxs)
 
 static void fxs_powerdown_slic_locked(struct rtl9617c_fxs *fxs)
 {
+	if (fxs->slic_type == FXS_SLIC_PEF31001) {
+		dxs_set_test_loop_locked(fxs, 0, false);
+		dxs_set_opmode_locked(fxs, 0, DXS_OPMODE_DISCONNECT, 0);
+		dxs_pcm_ch_enable_locked(fxs, 0, false, 2, 1);
+		msleep(10);
+		if (fxs->reset_gpio)
+			gpiod_set_value_cansleep(fxs->reset_gpio, 1);
+		return;
+	}
+
 	vp_mpi_w1(fxs, 0x01, VP886_R_OPCOND_WR, 0xc0);
 	vp_mpi_w1(fxs, 0x01, VP886_R_STATE_WR, VP886_STATE_DISCONNECT);
 	msleep(10);
@@ -886,7 +996,7 @@ static enum hrtimer_restart fxs_pcm_timer_cb(struct hrtimer *timer)
 			int k;
 
 			for (k = 0; k < SSP_FRAME_SAMPLES; k++) {
-				s16 smp = (s16)src[k * SSP_SUBSLOTS];
+				s16 smp = (s16)src[k * SSP_SUBSLOTS + fxs->pcm_subslot];
 				u16 mag = (smp < 0) ? (u16)(-smp) : (u16)smp;
 
 				rx_blk[k] = smp;
@@ -1021,10 +1131,11 @@ static enum hrtimer_restart fxs_pcm_timer_cb(struct hrtimer *timer)
 				if (mag > peak)
 					peak = mag;
 
-				dst[k * SSP_SUBSLOTS + 0] = (u16)smp;
+				dst[k * SSP_SUBSLOTS + 0] = 0;
 				dst[k * SSP_SUBSLOTS + 1] = 0;
 				dst[k * SSP_SUBSLOTS + 2] = 0;
 				dst[k * SSP_SUBSLOTS + 3] = 0;
+				dst[k * SSP_SUBSLOTS + fxs->pcm_subslot] = (u16)smp;
 			}
 			fxs->tx_peak = peak;
 			fxs->tx_frames++;
@@ -1180,7 +1291,9 @@ static int fxs_alsa_register(struct rtl9617c_fxs *fxs)
 	strscpy(fxs->card->driver, DRV_NAME, sizeof(fxs->card->driver));
 	strscpy(fxs->card->shortname, "RTL9617C FXS", sizeof(fxs->card->shortname));
 	snprintf(fxs->card->longname, sizeof(fxs->card->longname),
-		 "Realtek RTL9617C ZSI FXS (%s, 8kHz S16_LE)", fxs->chip_name);
+		 "Realtek RTL9617C %s FXS (%s, 8kHz S16_LE)",
+		 (fxs->slic_type == FXS_SLIC_PEF31001) ? "PCM" : "ZSI",
+		 fxs->chip_name);
 
 	ret = snd_pcm_new(fxs->card, "FXS PCM", 0, 1, 1, &fxs->pcm);
 	if (ret)
@@ -1236,39 +1349,58 @@ static void fxs_poll_work_fn(struct work_struct *work)
 {
 	struct rtl9617c_fxs *fxs = container_of(to_delayed_work(work),
 						struct rtl9617c_fxs, poll_work);
-	u8 sig[4], hw_state, swctrl;
-	bool new_hook, hook_changed = false;
+	bool new_hook = fxs->hook_off, hook_changed = false;
 
 	if (fxs->stopping)
 		return;
 
 	mutex_lock(&fxs->spi_lock);
 
-	vp_mpi_read(fxs, 0x01, VP886_R_SIGREG_NO_UL_RD, sig, 4);
-	vp_mpi_read(fxs, 0x01, VP886_R_STATE_RD, &hw_state, 1);
-	vp_mpi_read(fxs, 0x01, VP886_R_SWCTRL_RD, &swctrl, 1);
+	if (fxs->slic_type == FXS_SLIC_PEF31001) {
+		fxs->dxs_hook_evt = -1;
+		fxs->dxs_fault_evt = 0;
+		dxs_drain_outbox_locked(fxs, NULL, 0, NULL);
 
-	memcpy(fxs->last_sig, sig, 4);
-	fxs->last_hw_state = hw_state;
-	fxs->last_swctrl = swctrl;
-
-	if ((sig[0] & (VP886_SIG0_CFAIL | VP886_SIG0_OCALM | VP886_SIG0_TEMPA)) ||
-	    (sig[2] & (VP886_SIG2_OVALM | VP886_SIG2_CPUVLO)) ||
-	    (hw_state & 0x0f) == VP886_STATE_SHUTDOWN) {
-		if (fxs->line_state != FXS_ST_DISCONNECT) {
-			fxs->faults++;
-			dev_warn(fxs->dev,
-				 "SLIC fault detected (SIG=%02x%02x%02x%02x STATE=%02x SWCTRL=%02x); disconnecting\n",
-				 sig[0], sig[1], sig[2], sig[3], hw_state, swctrl);
-			fxs->ring_mode = FXS_RING_OFF;
-			fxs_set_tone_internal(fxs, FXS_TONE_OFF);
-			fxs_apply_hw_state_locked(fxs, FXS_ST_DISCONNECT);
+		if (fxs->dxs_fault_evt) {
+			fxs->faults += fxs->dxs_fault_evt;
+			if (fxs->line_state != FXS_ST_DISCONNECT) {
+				fxs->ring_mode = FXS_RING_OFF;
+				fxs_set_tone_internal(fxs, FXS_TONE_OFF);
+				fxs_apply_hw_state_locked(fxs, FXS_ST_DISCONNECT);
+			}
+			goto out_resched;
 		}
-		vp_mpi_read(fxs, 0x01, VP886_R_SIGREG_RD, sig, 4);
-		goto out_resched;
+		if (fxs->dxs_hook_evt >= 0)
+			new_hook = (fxs->dxs_hook_evt != 0);
+	} else {
+		u8 sig[4], hw_state, swctrl;
+
+		vp_mpi_read(fxs, 0x01, VP886_R_SIGREG_NO_UL_RD, sig, 4);
+		vp_mpi_read(fxs, 0x01, VP886_R_STATE_RD, &hw_state, 1);
+		vp_mpi_read(fxs, 0x01, VP886_R_SWCTRL_RD, &swctrl, 1);
+
+		memcpy(fxs->last_sig, sig, 4);
+		fxs->last_hw_state = hw_state;
+		fxs->last_swctrl = swctrl;
+
+		if ((sig[0] & (VP886_SIG0_CFAIL | VP886_SIG0_OCALM | VP886_SIG0_TEMPA)) ||
+		    (sig[2] & (VP886_SIG2_OVALM | VP886_SIG2_CPUVLO)) ||
+		    (hw_state & 0x0f) == VP886_STATE_SHUTDOWN) {
+			if (fxs->line_state != FXS_ST_DISCONNECT) {
+				fxs->faults++;
+				dev_warn(fxs->dev,
+					 "SLIC fault detected (SIG=%02x%02x%02x%02x STATE=%02x SWCTRL=%02x); disconnecting\n",
+					 sig[0], sig[1], sig[2], sig[3], hw_state, swctrl);
+				fxs->ring_mode = FXS_RING_OFF;
+				fxs_set_tone_internal(fxs, FXS_TONE_OFF);
+				fxs_apply_hw_state_locked(fxs, FXS_ST_DISCONNECT);
+			}
+			vp_mpi_read(fxs, 0x01, VP886_R_SIGREG_RD, sig, 4);
+			goto out_resched;
+		}
+		new_hook = !!(sig[0] & VP886_SIG0_HOOK);
 	}
 
-	new_hook = !!(sig[0] & VP886_SIG0_HOOK);
 	if (new_hook != fxs->hook_off) {
 		fxs->hook_off = new_hook;
 		fxs->hook_events++;
@@ -1597,6 +1729,11 @@ static ssize_t chip_show(struct device *dev, struct device_attribute *attr, char
 {
 	struct rtl9617c_fxs *fxs = dev_get_drvdata(dev);
 
+	if (fxs->slic_type == FXS_SLIC_PEF31001)
+		return sysfs_emit(buf, "%s (FW=%u.%u.%u rev=0x%02x ch=%u PCM)\n",
+				  fxs->chip_name, fxs->dxs_fw_maj, fxs->dxs_fw_min,
+				  fxs->dxs_fw_step, fxs->rcn, fxs->num_ch);
+
 	return sysfs_emit(buf, "%s (RCN=0x%02x PCN=0x%02x ch=%u ZSI)\n",
 			  fxs->chip_name, fxs->rcn, fxs->pcn, fxs->num_ch);
 }
@@ -1862,10 +1999,101 @@ ATTRIBUTE_GROUPS(fxs);
 
 /* ---------------- Platform Driver Probe & Remove ---------------- */
 
+static enum fxs_slic_type fxs_parse_slic_type(struct device *dev)
+{
+	const char *dt_type = NULL;
+
+	if (slic_type_param && slic_type_param[0]) {
+		if (!strcmp(slic_type_param, "pef31001") || !strcmp(slic_type_param, "dxs"))
+			return FXS_SLIC_PEF31001;
+		if (!strcmp(slic_type_param, "le964x") || !strcmp(slic_type_param, "zsi"))
+			return FXS_SLIC_LE964X;
+		return FXS_SLIC_AUTO;
+	}
+
+	if (dev->of_node && !of_property_read_string(dev->of_node, "realtek,slic-type", &dt_type)) {
+		if (!strcmp(dt_type, "pef31001") || !strcmp(dt_type, "dxs"))
+			return FXS_SLIC_PEF31001;
+		if (!strcmp(dt_type, "le964x") || !strcmp(dt_type, "zsi"))
+			return FXS_SLIC_LE964X;
+	}
+	return FXS_SLIC_AUTO;
+}
+
+static int fxs_init_pef31001_locked(struct rtl9617c_fxs *fxs)
+{
+	u16 rb = 0;
+	int ret;
+
+	fxs->slic_type = FXS_SLIC_PEF31001;
+	fxs->pcm_subslot = (dxs_subslot >= 0 && dxs_subslot < SSP_SUBSLOTS) ?
+			   (u32)dxs_subslot : 1U;
+	fxs->chip_name = "PEF31001";
+	fxs->dxs_hook_evt = -1;
+
+	dxs_hw_reset(fxs);
+
+	ret = dxs_probe_slic_locked(fxs, 80, &rb);
+	if (ret) {
+		dev_info(fxs->dev,
+			 "no PEF31001 DuSLIC-XS detected on PER_SPI (reg0x06=0x%04x)\n", rb);
+		return ret;
+	}
+
+	ret = dxs_load_firmware_locked(fxs, dxs_fw_name);
+	if (ret)
+		return ret;
+
+	ret = dxs_fw_init_locked(fxs);
+	if (ret) {
+		dev_err(fxs->dev, "PEF31001 FW init failed (%d)\n", ret);
+		return ret;
+	}
+
+	/* Keep unused silicon channel 1 powered down on single-RJ11 boards */
+	if (fxs->num_ch >= 2)
+		dxs_set_opmode_locked(fxs, 1, DXS_OPMODE_DISCONNECT, 0);
+
+	ret = dxs_load_bbd_locked(fxs, dxs_bbd_name, 0);
+	if (ret)
+		return ret;
+
+	ret = dxs_calibrate_locked(fxs, 0);
+	if (ret)
+		return ret;
+
+	/* Start SSP0 2.048 MHz PCM clock before configuring PEF31001 PCM interface */
+	ssp0_dma_start(fxs);
+	msleep(20);
+
+	ret = dxs_pcm_if_cfg_locked(fxs);
+	if (ret) {
+		dev_err(fxs->dev, "PEF31001 PCM interface config failed (%d)\n", ret);
+		return ret;
+	}
+
+	ret = dxs_pcm_ch_enable_locked(fxs, 0, true, 2, 1);
+	if (ret) {
+		dev_err(fxs->dev, "PEF31001 PCM channel enable failed (%d)\n", ret);
+		return ret;
+	}
+
+	fxs->ring_mode = FXS_RING_OFF;
+	fxs_apply_hw_state_locked(fxs, FXS_ST_STANDBY);
+	dxs_wait_opmode_evt_locked(fxs, 200);
+	fxs->dxs_hook_evt = -1;
+	dxs_drain_outbox_locked(fxs, NULL, 0, NULL);
+	if (fxs->dxs_hook_evt >= 0)
+		fxs->hook_off = (fxs->dxs_hook_evt != 0);
+	return 0;
+}
+
 static int rtl9617c_fxs_probe(struct platform_device *pdev)
 {
 	struct device *dev = &pdev->dev;
 	struct rtl9617c_fxs *fxs;
+	enum fxs_slic_type req_type;
+	u32 gpio2_clear_mask;
 	int ret;
 
 	fxs = devm_kzalloc(dev, sizeof(*fxs), GFP_KERNEL);
@@ -1877,6 +2105,7 @@ static int rtl9617c_fxs_probe(struct platform_device *pdev)
 	fxs->ac_profile = FXS_AC_600R;		/* 600-ohm flat: optimal for 56k modems & voice */
 	fxs->highpass = true;
 	fxs->default_dial_tone = FXS_TONE_DIAL;	/* 450 Hz CN (switchable to us_dial / jp_dial) */
+	fxs->dxs_hook_evt = -1;
 	mutex_init(&fxs->spi_lock);
 	spin_lock_init(&fxs->pcm_lock);
 	init_waitqueue_head(&fxs->rx_wq);
@@ -1890,6 +2119,12 @@ static int rtl9617c_fxs_probe(struct platform_device *pdev)
 	if (ret)
 		return ret;
 
+	req_type = fxs_parse_slic_type(dev);
+	fxs->reset_gpio = devm_gpiod_get_optional(dev, "reset", GPIOD_OUT_LOW);
+	if (IS_ERR(fxs->reset_gpio))
+		return dev_err_probe(dev, PTR_ERR(fxs->reset_gpio),
+				     "failed to acquire SLIC reset GPIO\n");
+
 	fxs->pinctrl = ioremap(TAURUS_PINCTRL_BASE, TAURUS_PINCTRL_SIZE);
 	fxs->spi     = ioremap(TAURUS_PER_SPI_BASE, TAURUS_PER_SPI_SIZE);
 	fxs->dma_glb = ioremap(TAURUS_DMA_GLB_SSP_BASE, TAURUS_DMA_GLB_SSP_SIZE);
@@ -1900,10 +2135,20 @@ static int rtl9617c_fxs_probe(struct platform_device *pdev)
 		goto err_unmap;
 	}
 
+	/*
+	 * Pinmux: PMUX_104 (SSP0) | PMUX_106 (PER_SPI / voip_spi).
+	 * On PEF31001 boards (TYFZA1), GPIO_206 and GPIO_207 are LED_PWR_G / LED_PPP_G,
+	 * so only clear GPIO_200..203 (0x000f) and GPIO_208..211 (0x0f00).
+	 * On Le964x ZSI boards (PT1500-H10), keep original 0x0fc0 mask untouched.
+	 */
+	gpio2_clear_mask = (req_type == FXS_SLIC_PEF31001 ||
+			    (req_type == FXS_SLIC_AUTO && fxs->reset_gpio)) ?
+			   (0x0000000fU | 0x00000f00U) :
+			   (0x0000000fU | 0x00000fc0U);
 	fxs->saved_mux1  = readl(fxs->pinctrl + 0x04);
 	fxs->saved_gpio2 = readl(fxs->pinctrl + 0x18);
 	writel(fxs->saved_mux1 | BIT(4) | BIT(6), fxs->pinctrl + 0x04);
-	writel(fxs->saved_gpio2 & ~(0x0000000fU | 0x00000fc0U), fxs->pinctrl + 0x18);
+	writel(fxs->saved_gpio2 & ~gpio2_clear_mask, fxs->pinctrl + 0x18);
 
 	fxs->tx_desc = dma_alloc_coherent(dev, SSP_NUM_DESC * sizeof(*fxs->tx_desc),
 					  &fxs->tx_desc_dma, GFP_KERNEL);
@@ -1918,34 +2163,61 @@ static int rtl9617c_fxs_probe(struct platform_device *pdev)
 		goto err_dma;
 	}
 
-	ssp0_dma_start(fxs);
-	/* Allow cold-boot Le9641/Le9643 ZSI PLL & POR wakeup (~50-100ms) */
-	msleep(100);
+	led_trigger_register_simple("fxs0", &fxs->led_trig);
 
-	mutex_lock(&fxs->spi_lock);
-	{
-		u8 last_rcn = 0xff, last_pcn = 0xff, last_ec = 0xff;
-		int attempt;
-
-		for (attempt = 0; attempt < 4; attempt++) {
-			ret = fxs_probe_slic(fxs, &last_rcn, &last_pcn, &last_ec);
-			if (!ret)
-				break;
-			msleep(50);
-		}
+	if (req_type == FXS_SLIC_PEF31001) {
+		mutex_lock(&fxs->spi_lock);
+		ret = fxs_init_pef31001_locked(fxs);
+		mutex_unlock(&fxs->spi_lock);
 		if (ret) {
-			dev_info(fxs->dev,
-				 "no SLIC detected on ZSI bus (RCN=0x%02x PCN=0x%02x EC=0x%02x); "
-				 "assuming non-FXS hardware (e.g. PT1500-H01)\n",
-				 last_rcn, last_pcn, last_ec);
-			mutex_unlock(&fxs->spi_lock);
+			led_trigger_unregister_simple(fxs->led_trig);
+			fxs->led_trig = NULL;
 			goto err_stop_ssp;
 		}
-	}
+	} else {
+		fxs->slic_type = FXS_SLIC_LE964X;
+		fxs->pcm_subslot = 0;
+		ssp0_dma_start(fxs);
+		/* Allow cold-boot Le9641/Le9643 ZSI PLL & POR wakeup (~50-100ms) */
+		msleep(100);
 
-	led_trigger_register_simple("fxs0", &fxs->led_trig);
-	fxs_init_slic_locked(fxs);
-	mutex_unlock(&fxs->spi_lock);
+		mutex_lock(&fxs->spi_lock);
+		{
+			u8 last_rcn = 0xff, last_pcn = 0xff, last_ec = 0xff;
+			int attempt;
+
+			for (attempt = 0; attempt < 4; attempt++) {
+				ret = fxs_probe_slic(fxs, &last_rcn, &last_pcn, &last_ec);
+				if (!ret)
+					break;
+				msleep(50);
+			}
+			if (ret) {
+				if (req_type == FXS_SLIC_AUTO && fxs->reset_gpio) {
+					ssp0_dma_stop(fxs);
+					ret = fxs_init_pef31001_locked(fxs);
+					mutex_unlock(&fxs->spi_lock);
+					if (ret) {
+						led_trigger_unregister_simple(fxs->led_trig);
+						fxs->led_trig = NULL;
+						goto err_stop_ssp;
+					}
+				} else {
+					dev_info(fxs->dev,
+						 "no SLIC detected on ZSI bus (RCN=0x%02x PCN=0x%02x EC=0x%02x); "
+						 "assuming non-FXS hardware (e.g. PT1500-H01)\n",
+						 last_rcn, last_pcn, last_ec);
+					mutex_unlock(&fxs->spi_lock);
+					led_trigger_unregister_simple(fxs->led_trig);
+					fxs->led_trig = NULL;
+					goto err_stop_ssp;
+				}
+			} else {
+				fxs_init_slic_locked(fxs);
+				mutex_unlock(&fxs->spi_lock);
+			}
+		}
+	}
 
 	fxs->devt = fxs_base_devt;
 	cdev_init(&fxs->cdev, &fxs_cdev_fops);
@@ -1969,15 +2241,27 @@ static int rtl9617c_fxs_probe(struct platform_device *pdev)
 	hrtimer_start(&fxs->pcm_timer, ktime_set(0, PCM_TIMER_NS), HRTIMER_MODE_REL);
 	schedule_delayed_work(&fxs->poll_work, msecs_to_jiffies(POLL_WORK_MS));
 
-	dev_info(dev, "ready: %s (RCN=0x%02x PCN=0x%02x ch=%u ZSI, ac=%s, /dev/fxs0%s, PE0/PE1 free)\n",
-		 fxs->chip_name, fxs->rcn, fxs->pcn, fxs->num_ch,
-		 ac_to_str(fxs->ac_profile),
+	if (fxs->slic_type == FXS_SLIC_PEF31001) {
+		dev_info(dev, "ready: %s (FW=%u.%u.%u rev=0x%02x ch=%u PCM slot=%u, /dev/fxs0%s, PE0/PE1 free)\n",
+			 fxs->chip_name, fxs->dxs_fw_maj, fxs->dxs_fw_min, fxs->dxs_fw_step,
+			 fxs->rcn, fxs->num_ch, fxs->pcm_subslot,
 #if IS_ENABLED(CONFIG_SND_PCM)
-		 fxs->card ? " + ALSA hw:0,0" : ""
+			 fxs->card ? " + ALSA hw:0,0" : ""
 #else
-		 ""
+			 ""
 #endif
-	);
+		);
+	} else {
+		dev_info(dev, "ready: %s (RCN=0x%02x PCN=0x%02x ch=%u ZSI, ac=%s, /dev/fxs0%s, PE0/PE1 free)\n",
+			 fxs->chip_name, fxs->rcn, fxs->pcn, fxs->num_ch,
+			 ac_to_str(fxs->ac_profile),
+#if IS_ENABLED(CONFIG_SND_PCM)
+			 fxs->card ? " + ALSA hw:0,0" : ""
+#else
+			 ""
+#endif
+		);
+	}
 	return 0;
 
 err_cdev:
@@ -2133,4 +2417,4 @@ module_exit(rtl9617c_fxs_exit);
 
 MODULE_LICENSE("GPL");
 MODULE_AUTHOR("ImmortalWrt RTL9617C Contributors");
-MODULE_DESCRIPTION("Realtek RTL9617C native ARM64 ZSI FXS/POTS & ALSA PCM driver (Le9641/Le9643)");
+MODULE_DESCRIPTION("Realtek RTL9617C native ARM64 ZSI/PCM FXS/POTS & ALSA driver (Le9641/Le9643/PEF31001)");
