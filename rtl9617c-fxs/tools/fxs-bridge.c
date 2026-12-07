@@ -6,7 +6,8 @@
  *   fxs-bridge monitor          - Live hook status, audio level (dBm0), and DTMF decoder
  *   fxs-bridge loopback         - 1-second bit-exact ZSI Le9641 hardware PCM self-test
  *   fxs-bridge echo             - Live handset/line audio echo test
- *   fxs-bridge tcp <port>       - Raw 8 kHz S16_LE full-duplex PCM TCP server (for softmodems)
+ *   fxs-bridge tcp <port> [bind_addr]
+ *                               - Raw 8 kHz S16_LE full-duplex PCM TCP server (default 127.0.0.1)
  */
 
 #include <stdio.h>
@@ -243,22 +244,33 @@ static int cmd_echo(void)
 	return 0;
 }
 
-static int cmd_tcp(int port)
+static int cmd_tcp(int port, const char *bind_addr)
 {
-	int srv = socket(AF_INET, SOCK_STREAM, 0);
+	int srv;
 	struct sockaddr_in addr;
 	int opt = 1;
 
+	if (port <= 0 || port > 65535) {
+		fprintf(stderr, "Invalid TCP port: %d (must be 1..65535)\n", port);
+		return 1;
+	}
+	if (!bind_addr || !bind_addr[0])
+		bind_addr = "127.0.0.1";
+
+	memset(&addr, 0, sizeof(addr));
+	addr.sin_family = AF_INET;
+	addr.sin_port = htons((uint16_t)port);
+	if (inet_pton(AF_INET, bind_addr, &addr.sin_addr) != 1) {
+		fprintf(stderr, "Invalid bind IPv4 address: %s\n", bind_addr);
+		return 1;
+	}
+
+	srv = socket(AF_INET, SOCK_STREAM, 0);
 	if (srv < 0) {
 		perror("socket");
 		return 1;
 	}
 	setsockopt(srv, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
-
-	memset(&addr, 0, sizeof(addr));
-	addr.sin_family = AF_INET;
-	addr.sin_addr.s_addr = htonl(INADDR_ANY);
-	addr.sin_port = htons((uint16_t)port);
 
 	if (bind(srv, (struct sockaddr *)&addr, sizeof(addr)) < 0) {
 		perror("bind");
@@ -271,12 +283,15 @@ static int cmd_tcp(int port)
 		return 1;
 	}
 
-	printf("fxs-bridge TCP PCM server listening on 0.0.0.0:%d (8kHz S16_LE mono raw)...\n", port);
+	printf("fxs-bridge TCP PCM server listening on %s:%d (8kHz S16_LE mono raw)...\n",
+	       bind_addr, port);
 	fflush(stdout);
 
 	while (!g_stop) {
 		int cli = accept(srv, NULL, NULL);
-		int fxs, one = 1, off = 0, st = 2;
+		int fxs, one = 1, off = 0, st = 2, fl;
+		uint8_t tcp_rem = 0;
+		bool has_rem = false;
 
 		if (cli < 0) {
 			if (errno == EINTR)
@@ -291,10 +306,12 @@ static int cmd_tcp(int port)
 			close(cli);
 			continue;
 		}
-		fcntl(cli, F_SETFL, O_NONBLOCK);
+		fl = fcntl(cli, F_GETFL, 0);
+		if (fl >= 0)
+			fcntl(cli, F_SETFL, fl | O_NONBLOCK);
 		ioctl(fxs, FXS_IOC_SET_TONE, &off);
 		ioctl(fxs, FXS_IOC_SET_STATE, &st);
-		printf("Client connected -> bridging %s <-> TCP:%d\n", FXS_DEV, port);
+		printf("Client connected -> bridging %s <-> %s:%d\n", FXS_DEV, bind_addr, port);
 		fflush(stdout);
 
 		while (!g_stop) {
@@ -302,7 +319,7 @@ static int cmd_tcp(int port)
 				{ .fd = fxs, .events = POLLIN },
 				{ .fd = cli, .events = POLLIN },
 			};
-			uint8_t buf[320];
+			uint8_t buf[322];
 			int pr = poll(pfds, 2, 100);
 
 			if (pr < 0) {
@@ -310,32 +327,66 @@ static int cmd_tcp(int port)
 					continue;
 				break;
 			}
+			if (pfds[0].revents & (POLLERR | POLLHUP | POLLNVAL))
+				break;
 			if (pfds[0].revents & POLLIN) {
-				ssize_t r = read(fxs, buf, sizeof(buf));
-				if (r > 0) {
+				ssize_t r = read(fxs, buf, 320);
+				if (r < 0) {
+					if (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR)
+						goto drop;
+				} else if (r > 0) {
 					ssize_t off_b = 0;
-					while (off_b < r) {
+					while (off_b < r && !g_stop) {
 						ssize_t w = send(cli, buf + off_b, (size_t)(r - off_b), MSG_NOSIGNAL);
-						if (w <= 0) {
-							if (errno == EAGAIN || errno == EWOULDBLOCK)
-								continue;
-							goto drop;
+						if (w > 0) {
+							off_b += w;
+							continue;
 						}
-						off_b += w;
+						if (w == 0)
+							goto drop;
+						if (errno == EINTR)
+							continue;
+						if (errno == EAGAIN || errno == EWOULDBLOCK) {
+							struct pollfd psend = { .fd = cli, .events = POLLOUT };
+							int sp = poll(&psend, 1, 5000);
+							if (sp <= 0) {
+								if (sp < 0 && errno == EINTR)
+									continue;
+								goto drop;
+							}
+							if (psend.revents & (POLLERR | POLLHUP | POLLNVAL))
+								goto drop;
+							continue;
+						}
+						goto drop;
 					}
 				}
 			}
-			if (pfds[1].revents & (POLLIN | POLLHUP | POLLERR)) {
-				ssize_t r = recv(cli, buf, sizeof(buf), 0);
-				if (r <= 0) {
-					if (r < 0 && (errno == EAGAIN || errno == EWOULDBLOCK))
+			if (pfds[1].revents & (POLLIN | POLLHUP | POLLERR | POLLNVAL)) {
+				size_t start = has_rem ? 1 : 0;
+				ssize_t r = recv(cli, buf + start, 320, 0);
+				if (r < 0) {
+					if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR)
 						continue;
 					break;
 				}
-				/* Ensure even byte alignment (S16_LE) */
-				r &= ~1;
-				if (r > 0)
-					(void)write(fxs, buf, (size_t)r);
+				if (r == 0)
+					break;
+				if (has_rem)
+					buf[0] = tcp_rem;
+				size_t total = start + (size_t)r;
+				size_t even = total & ~(size_t)1;
+				if (total & 1) {
+					tcp_rem = buf[even];
+					has_rem = true;
+				} else {
+					has_rem = false;
+				}
+				if (even > 0) {
+					ssize_t wr = write(fxs, buf, even);
+					if (wr < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR)
+						break;
+				}
 			}
 		}
 drop:
@@ -358,7 +409,7 @@ int main(int argc, char **argv)
 
 	if (argc < 2) {
 		fprintf(stderr,
-			"Usage: %s <monitor|loopback|echo|tcp <port>>\n", argv[0]);
+			"Usage: %s <monitor|loopback|echo|tcp <port> [bind_addr]>\n", argv[0]);
 		return 1;
 	}
 
@@ -369,7 +420,7 @@ int main(int argc, char **argv)
 	if (strcmp(argv[1], "echo") == 0)
 		return cmd_echo();
 	if (strcmp(argv[1], "tcp") == 0 && argc >= 3)
-		return cmd_tcp(atoi(argv[2]));
+		return cmd_tcp(atoi(argv[2]), (argc >= 4) ? argv[3] : "127.0.0.1");
 
 	fprintf(stderr, "Unknown command: %s\n", argv[1]);
 	return 1;

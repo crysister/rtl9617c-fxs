@@ -1,4 +1,4 @@
-/* RTL9617C FXS Telephony & Optional 56k Dial-Up — Vantage, Argon & Bootstrap adaptive */
+/* RTL9617C FXS Telephony & Optional 56k Dial-Up — Vantage, Argon, Bootstrap, Material & OpenWrt2020 adaptive */
 .rtlfxs {
 	--fx-accent: var(--v-accent-text, var(--primary, var(--primary-color-high, #5e72e4)));
 	--fx-accent-fill: var(--v-accent-fill, var(--primary, var(--primary-color-high, #5e72e4)));
@@ -22,8 +22,10 @@
 	min-width: 0;
 }
 .rtlfxs *, .rtlfxs *::before, .rtlfxs *::after { box-sizing: border-box; }
+/* Apply system-dark fallback only on themes that support auto dark mode (never on light-only Material / OpenWrt2020) */
 @media (prefers-color-scheme: dark) {
-	:root:not([data-argon-mode="light"]):not([data-darkmode="false"]) .rtlfxs {
+	html[data-argon-mode="normal"] .rtlfxs,
+	html[data-vt-look-theme] .rtlfxs {
 		--fx-border: var(--v-line, var(--border-color, #3c3c3c));
 		--fx-border-2: var(--v-line-2, var(--control-border, #515151));
 		--fx-muted: var(--v-text-3, var(--muted-text, #adb5bd));
@@ -35,12 +37,12 @@
 }
 :root[data-darkmode="true"] .rtlfxs,
 :root[data-argon-mode="dark"] .rtlfxs {
-	--fx-border: var(--v-line, var(--border-color, #3c3c3c));
-	--fx-border-2: var(--v-line-2, var(--control-border, #515151));
-	--fx-muted: var(--v-text-3, var(--muted-text, #adb5bd));
-	--fx-surface: var(--v-surface, var(--surface-color, #252526));
-	--fx-inset: var(--v-surface-3, var(--surface-muted, #2d2d2d));
-	--fx-text: var(--v-text, var(--text-strong, #e6e6e6));
+	--fx-border: var(--v-line, var(--border-color, var(--border-color-medium, #3c3c3c)));
+	--fx-border-2: var(--v-line-2, var(--control-border, var(--border-color-high, #515151)));
+	--fx-muted: var(--v-text-3, var(--muted-text, var(--text-color-medium, #adb5bd)));
+	--fx-surface: var(--v-surface, var(--surface-color, var(--background-color-high, #252526)));
+	--fx-inset: var(--v-surface-3, var(--surface-muted, var(--background-color-low, #2d2d2d)));
+	--fx-text: var(--v-text, var(--text-strong, var(--text-color-highest, #e6e6e6)));
 	--fx-shadow: var(--v-shadow, var(--section-shadow, 0 3px 12px rgba(0, 0, 0, .35)));
 }
 
@@ -48,10 +50,16 @@
 	display: flex; align-items: flex-start; justify-content: space-between;
 	flex-wrap: wrap; gap: 14px; margin: 6px 0 18px;
 }
+html[data-argon-mode] #view > .rtlfxs { gap: 0; }
 html[data-argon-mode] .rtlfxs .fx-header {
 	margin: 0 0 18px; padding: 18px 22px;
 	border: 1px solid var(--fx-border); border-radius: var(--fx-radius);
 	background: var(--fx-surface); box-shadow: var(--fx-shadow);
+}
+html[data-argon-mode] .rtlfxs .fx-header h2,
+html[data-argon-mode] .rtlfxs .fx-title {
+	margin: 0 0 6px; padding: 0; border: 0; width: auto; border-radius: 0;
+	box-shadow: none; background: none; color: var(--fx-text);
 }
 html[data-argon-mode] .rtlfxs .fx-card > h3 {
 	margin: 0 0 8px; padding: 0; border: 0; width: auto; border-radius: 0;
@@ -61,12 +69,22 @@ html[data-argon-mode] .rtlfxs .fx-card > h3 {
 html[data-argon-mode] .rtlfxs label > input[type="checkbox"] {
 	position: static; top: auto; right: auto; vertical-align: middle; flex: none; margin: 0;
 }
+.rtlfxs .fx-header h2,
+.rtlfxs .fx-title {
+	margin: 0 0 6px; padding: 0; border: 0; width: auto; border-radius: 0;
+	box-shadow: none; background: none; line-height: 1.25;
+	font-size: var(--v-fs-2xl, 22px); font-weight: 700; color: var(--fx-text);
+	display: flex; align-items: center; gap: 10px; flex-wrap: wrap;
+}
 .rtlfxs .fx-header h2.vt-repeat {
 	position: static !important; width: auto !important; height: auto !important;
-	min-height: 0 !important; margin: 0 0 4px !important;
+	min-height: 0 !important; margin: 0 0 6px !important; padding: 0 !important;
+	background: none !important; box-shadow: none !important; border-radius: 0 !important;
 	overflow: visible !important; clip-path: none !important; white-space: normal !important;
 }
-.rtlfxs .fx-title { margin: 0 0 4px; font-size: 20px; font-weight: 700; display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+html[data-vt-look-theme] .rtlfxs .fx-header h2 {
+	letter-spacing: -.02em; line-height: 1.2;
+}
 .rtlfxs .fx-sub { margin: 0; font-size: 13px; color: var(--fx-muted); }
 .rtlfxs .fx-badges { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
 
@@ -81,15 +99,16 @@ html[data-argon-mode] .rtlfxs label > input[type="checkbox"] {
 .rtlfxs .fx-pill.accent { border-color: rgba(94, 114, 228, .45); background: var(--fx-accent-soft); color: var(--fx-accent); }
 
 .rtlfxs .fx-kpi-grid {
-	display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+	display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 150px), 1fr));
 	gap: 12px; margin-bottom: 18px;
 }
 .rtlfxs .fx-kpi {
 	background: var(--fx-surface); border: 1px solid var(--fx-border);
 	border-radius: var(--fx-radius); padding: 13px 15px; box-shadow: var(--fx-shadow);
+	min-width: 0;
 }
 .rtlfxs .fx-kpi .k { font-size: 11px; text-transform: uppercase; letter-spacing: .04em; color: var(--fx-muted); }
-.rtlfxs .fx-kpi .v { font-size: 17px; font-weight: 700; margin-top: 5px; font-family: var(--fx-mono); }
+.rtlfxs .fx-kpi .v { font-size: 17px; font-weight: 700; margin-top: 5px; font-family: var(--fx-mono); overflow-wrap: anywhere; }
 .rtlfxs .fx-kpi .d { font-size: 12px; color: var(--fx-muted); margin-top: 3px; }
 
 .rtlfxs .fx-tabs {
@@ -99,7 +118,8 @@ html[data-argon-mode] .rtlfxs label > input[type="checkbox"] {
 .rtlfxs .fx-tab {
 	padding: 8px 15px; border-radius: var(--fx-radius-ctl); border: 1px solid var(--fx-border);
 	background: var(--fx-surface); color: var(--fx-text); font-size: 13px; font-weight: 600;
-	cursor: pointer; transition: .15s;
+	line-height: 1.3; height: auto; min-height: 0; width: auto; box-shadow: none;
+	word-break: normal; cursor: pointer; transition: .15s;
 }
 .rtlfxs .fx-tab.active {
 	background: var(--fx-accent-fill); color: var(--fx-accent-ink); border-color: transparent;
@@ -108,16 +128,18 @@ html[data-argon-mode] .rtlfxs label > input[type="checkbox"] {
 .rtlfxs .fx-card {
 	background: var(--fx-surface); border: 1px solid var(--fx-border);
 	border-radius: var(--fx-radius); padding: 18px 20px; margin-bottom: 16px;
-	box-shadow: var(--fx-shadow);
+	box-shadow: var(--fx-shadow); min-width: 0;
 }
 .rtlfxs .fx-card h3 {
-	margin: 0 0 6px; font-size: 15px; font-weight: 700;
+	margin: 0 0 8px; padding: 0; border: 0; width: auto; border-radius: 0;
+	box-shadow: none; background: none; line-height: 1.35;
+	font-size: var(--v-fs-md, 15px); font-weight: 700; color: var(--fx-text);
 	display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 8px;
 }
 .rtlfxs .fx-card .fx-desc { margin: 0 0 14px; font-size: 13px; color: var(--fx-muted); line-height: 1.5; }
 
 .rtlfxs .fx-form-grid {
-	display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 14px;
+	display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 260px), 1fr)); gap: 14px;
 }
 .rtlfxs .fx-field { display: flex; flex-direction: column; gap: 5px; min-width: 0; }
 .rtlfxs .fx-field label { font-size: 12px; font-weight: 600; color: var(--fx-muted); }
@@ -125,8 +147,8 @@ html[data-argon-mode] .rtlfxs label > input[type="checkbox"] {
 .rtlfxs .fx-field input[type="number"],
 .rtlfxs select {
 	padding: 8px 10px; border-radius: var(--fx-radius-ctl);
-	border: 1px solid var(--fx-border-2); background: var(--fx-inset); color: var(--fx-text);
-	font-size: 13px; height: 38px; line-height: 20px;
+	border: 1px solid var(--fx-border-2); background-color: var(--fx-inset); color: var(--fx-text);
+	font-size: 13px; height: 38px; min-height: 0; line-height: 20px; box-shadow: none;
 }
 .rtlfxs .fx-field input[type="text"],
 .rtlfxs .fx-field input[type="number"],
@@ -136,12 +158,30 @@ html[data-argon-mode] .rtlfxs label > input[type="checkbox"] {
 .rtlfxs select {
 	white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
 	appearance: none; -webkit-appearance: none;
-	padding-right: 28px;
+	padding-right: 30px;
+	background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='8' viewBox='0 0 12 8'%3E%3Cpath fill='none' stroke='%237a869a' stroke-width='1.8' stroke-linecap='round' stroke-linejoin='round' d='M1.5 1.5 6 6l4.5-4.5'/%3E%3C/svg%3E");
+	background-repeat: no-repeat;
+	background-position: right 10px center;
+	background-size: 12px 8px;
+	cursor: pointer;
+}
+.rtlfxs select option {
+	background-color: var(--fx-surface);
+	color: var(--fx-text);
 }
 .rtlfxs .fx-check {
 	display: flex; align-items: center; gap: 8px; font-size: 13px; font-weight: 600; cursor: pointer;
 	padding: 8px 10px; border-radius: var(--fx-radius-ctl); border: 1px solid var(--fx-border);
-	background: var(--fx-inset);
+	background: var(--fx-inset); color: var(--fx-text);
+}
+.rtlfxs .fx-check input[type="checkbox"] {
+	min-height: 0; margin: 0; padding: 0; border-bottom: 0; flex: none;
+	vertical-align: middle; accent-color: var(--fx-accent-fill);
+}
+.rtlfxs input[type="range"] {
+	height: auto; min-height: 0; padding: 0; border: 0;
+	background: transparent; box-shadow: none;
+	accent-color: var(--fx-accent-fill); vertical-align: middle;
 }
 
 .rtlfxs .fx-actions { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; margin-top: 14px; }
@@ -149,7 +189,8 @@ html[data-argon-mode] .rtlfxs label > input[type="checkbox"] {
 	display: inline-flex; align-items: center; gap: 6px; padding: 8px 14px;
 	border-radius: var(--fx-radius-ctl); border: 1px solid var(--fx-border-2);
 	background: var(--fx-inset); color: var(--fx-text); font-size: 13px; font-weight: 600;
-	cursor: pointer; text-decoration: none; transition: .15s;
+	line-height: 1.3; height: auto; min-height: 0; width: auto; box-shadow: none;
+	word-break: normal; cursor: pointer; text-decoration: none; transition: .15s;
 }
 .rtlfxs .fx-btn:hover { filter: brightness(1.06); }
 .rtlfxs .fx-btn.primary { background: var(--fx-accent-fill); color: var(--fx-accent-ink); border-color: transparent; }
@@ -171,3 +212,13 @@ html[data-argon-mode] .rtlfxs label > input[type="checkbox"] {
 	background: var(--fx-accent-soft); font-size: 13px; line-height: 1.55;
 }
 .rtlfxs .fx-hidden { display: none !important; }
+
+@media (max-width: 640px) {
+	html[data-argon-mode] .rtlfxs .fx-header { margin: 0 0 14px; padding: 14px 16px; }
+	.rtlfxs .fx-header h2,
+	.rtlfxs .fx-header h2.vt-repeat,
+	.rtlfxs .fx-title { font-size: var(--v-fs-xl, 19px); }
+	.rtlfxs .fx-card { padding: 14px 15px; }
+	.rtlfxs .fx-kpi { padding: 11px 12px; }
+	.rtlfxs .fx-actions select { max-width: 100%; }
+}

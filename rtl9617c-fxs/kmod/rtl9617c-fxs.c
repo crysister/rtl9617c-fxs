@@ -38,6 +38,7 @@
 #include <linux/cdev.h>
 #include <linux/device.h>
 #include <linux/fs.h>
+#include <linux/kref.h>
 #include <linux/uaccess.h>
 #include <linux/leds.h>
 #include <linux/slab.h>
@@ -88,6 +89,8 @@
 #define SSP_TX_AHEAD		3	/* 30ms playback cushion (zero underrun) */
 #define PCM_TIMER_NS		(2 * NSEC_PER_MSEC)	/* 2ms low-jitter ring service */
 #define POLL_WORK_MS		20	/* 20ms hook / cadence / fault watchdog */
+#define INIT_PROBE_MAX_RETRIES	6	/* Bounded async SLIC probe retries (~12s window) */
+#define INIT_PROBE_RETRY_MS	2000	/* Delay between async SLIC probe retries */
 
 /* Userspace audio FIFO (in 16-bit mono samples, power-of-2) */
 #define PCM_FIFO_SAMPLES	8192	/* 1024ms @ 8 kHz */
@@ -225,10 +228,12 @@ struct pcm_fifo {
 };
 
 struct rtl9617c_fxs {
+	struct kref kref;
 	struct device *dev;
-	struct cdev cdev;
+	struct cdev *cdev;
 	dev_t devt;
 	struct device *chrdev;
+	bool removed;
 
 	void __iomem *psds_init;
 	void __iomem *pinctrl;
@@ -328,12 +333,14 @@ struct rtl9617c_fxs {
 	u16 tx_peak;
 
 	/* Periodic engines & SSP0 clock watchdog */
+	struct mutex timer_lock;
 	struct hrtimer pcm_timer;
 	struct delayed_work init_work;
 	struct delayed_work poll_work;
 	u64 last_poll_rx_frames;
 	u32 pclk_stall_cnt;
 	u32 dxs_dead_cnt;
+	u8 init_retries;
 	bool pclk_lost;
 	bool stopping;
 
@@ -364,6 +371,15 @@ MODULE_PARM_DESC(dxs_subslot, "Override PEF31001 SSP0 DMA subslot (0..3, default
 static struct class *fxs_class;
 static dev_t fxs_base_devt;
 static struct platform_device *fallback_pdev;
+static DEFINE_SPINLOCK(fxs_dev_lock);
+static struct rtl9617c_fxs *fxs_active_dev;
+
+static void fxs_kref_release(struct kref *kref)
+{
+	struct rtl9617c_fxs *fxs = container_of(kref, struct rtl9617c_fxs, kref);
+
+	kfree(fxs);
+}
 
 /* 64-entry sine LUT scaled to amplitude 5000 (~ -13 dBm0 for telephony/modem) */
 static const s16 sine64_lut[64] = {
@@ -1007,7 +1023,7 @@ static enum hrtimer_restart fxs_pcm_timer_cb(struct hrtimer *timer)
 	s16 tx_blk[SSP_FRAME_SAMPLES];
 	int budget = 8;
 
-	if (unlikely(fxs->stopping || !fxs->dma_running))
+	if (unlikely(READ_ONCE(fxs->stopping) || !READ_ONCE(fxs->dma_running)))
 		return HRTIMER_NORESTART;
 
 	/* 1. Drain completed RX descriptors into rx_fifo and ALSA capture */
@@ -1044,13 +1060,14 @@ static enum hrtimer_restart fxs_pcm_timer_cb(struct hrtimer *timer)
 
 #if IS_ENABLED(CONFIG_SND_PCM)
 			{
+				struct snd_pcm_substream *rx_elapsed_sub = NULL;
 				unsigned long aflags;
 
 				spin_lock_irqsave(&fxs->alsa_lock, aflags);
 				if (fxs->alsa_rx_sub && READ_ONCE(fxs->alsa_rx_running)) {
 					struct snd_pcm_runtime *rt = fxs->alsa_rx_sub->runtime;
 
-					if (rt && rt->dma_area && rt->buffer_size) {
+					if (rt && rt->dma_area && rt->buffer_size && rt->period_size) {
 						u32 pos = fxs->alsa_rx_pos;
 						u32 bsz = (u32)rt->buffer_size;
 						u32 first = min_t(u32, SSP_FRAME_SAMPLES, bsz - pos);
@@ -1067,11 +1084,14 @@ static enum hrtimer_restart fxs_pcm_timer_cb(struct hrtimer *timer)
 						fxs->alsa_rx_period_acc += SSP_FRAME_SAMPLES;
 						if (fxs->alsa_rx_period_acc >= rt->period_size) {
 							fxs->alsa_rx_period_acc %= rt->period_size;
-							snd_pcm_period_elapsed(fxs->alsa_rx_sub);
+							rx_elapsed_sub = fxs->alsa_rx_sub;
 						}
 					}
 				}
 				spin_unlock_irqrestore(&fxs->alsa_lock, aflags);
+
+				if (rx_elapsed_sub)
+					snd_pcm_period_elapsed(rx_elapsed_sub);
 			}
 #endif
 
@@ -1103,13 +1123,14 @@ static enum hrtimer_restart fxs_pcm_timer_cb(struct hrtimer *timer)
 
 #if IS_ENABLED(CONFIG_SND_PCM)
 			{
+				struct snd_pcm_substream *tx_elapsed_sub = NULL;
 				unsigned long aflags;
 
 				spin_lock_irqsave(&fxs->alsa_lock, aflags);
 				if (fxs->alsa_tx_sub && READ_ONCE(fxs->alsa_tx_running)) {
 					struct snd_pcm_runtime *rt = fxs->alsa_tx_sub->runtime;
 
-					if (rt && rt->dma_area && rt->buffer_size) {
+					if (rt && rt->dma_area && rt->buffer_size && rt->period_size) {
 						u32 pos = fxs->alsa_tx_pos;
 						u32 bsz = (u32)rt->buffer_size;
 						u32 first = min_t(u32, SSP_FRAME_SAMPLES, bsz - pos);
@@ -1126,12 +1147,15 @@ static enum hrtimer_restart fxs_pcm_timer_cb(struct hrtimer *timer)
 						fxs->alsa_tx_period_acc += SSP_FRAME_SAMPLES;
 						if (fxs->alsa_tx_period_acc >= rt->period_size) {
 							fxs->alsa_tx_period_acc %= rt->period_size;
-							snd_pcm_period_elapsed(fxs->alsa_tx_sub);
+							tx_elapsed_sub = fxs->alsa_tx_sub;
 						}
 						got_alsa = true;
 					}
 				}
 				spin_unlock_irqrestore(&fxs->alsa_lock, aflags);
+
+				if (tx_elapsed_sub)
+					snd_pcm_period_elapsed(tx_elapsed_sub);
 			}
 #endif
 
@@ -1229,6 +1253,17 @@ static int fxs_alsa_open(struct snd_pcm_substream *substream)
 	return 0;
 }
 
+static void fxs_pcm_timer_sync(struct rtl9617c_fxs *fxs)
+{
+	mutex_lock(&fxs->timer_lock);
+	hrtimer_cancel(&fxs->pcm_timer);
+	if (!READ_ONCE(fxs->stopping) && READ_ONCE(fxs->dma_running) &&
+	    READ_ONCE(fxs->ready) && !READ_ONCE(fxs->pclk_lost))
+		hrtimer_start(&fxs->pcm_timer, ktime_set(0, PCM_TIMER_NS),
+			      HRTIMER_MODE_REL);
+	mutex_unlock(&fxs->timer_lock);
+}
+
 static int fxs_alsa_close(struct snd_pcm_substream *substream)
 {
 	struct rtl9617c_fxs *fxs = snd_pcm_substream_chip(substream);
@@ -1243,6 +1278,8 @@ static int fxs_alsa_close(struct snd_pcm_substream *substream)
 		fxs->alsa_rx_sub = NULL;
 	}
 	spin_unlock_irqrestore(&fxs->alsa_lock, flags);
+
+	fxs_pcm_timer_sync(fxs);
 	return 0;
 }
 
@@ -1266,7 +1303,10 @@ static int fxs_alsa_prepare(struct snd_pcm_substream *substream)
 static int fxs_alsa_trigger(struct snd_pcm_substream *substream, int cmd)
 {
 	struct rtl9617c_fxs *fxs = snd_pcm_substream_chip(substream);
+	unsigned long flags;
+	int ret = 0;
 
+	spin_lock_irqsave(&fxs->alsa_lock, flags);
 	switch (cmd) {
 	case SNDRV_PCM_TRIGGER_START:
 	case SNDRV_PCM_TRIGGER_RESUME:
@@ -1274,17 +1314,28 @@ static int fxs_alsa_trigger(struct snd_pcm_substream *substream, int cmd)
 			WRITE_ONCE(fxs->alsa_tx_running, 1);
 		else
 			WRITE_ONCE(fxs->alsa_rx_running, 1);
-		return 0;
+		break;
 	case SNDRV_PCM_TRIGGER_STOP:
 	case SNDRV_PCM_TRIGGER_SUSPEND:
 		if (substream->stream == SNDRV_PCM_STREAM_PLAYBACK)
 			WRITE_ONCE(fxs->alsa_tx_running, 0);
 		else
 			WRITE_ONCE(fxs->alsa_rx_running, 0);
-		return 0;
+		break;
 	default:
-		return -EINVAL;
+		ret = -EINVAL;
+		break;
 	}
+	spin_unlock_irqrestore(&fxs->alsa_lock, flags);
+	return ret;
+}
+
+static int fxs_alsa_sync_stop(struct snd_pcm_substream *substream)
+{
+	struct rtl9617c_fxs *fxs = snd_pcm_substream_chip(substream);
+
+	fxs_pcm_timer_sync(fxs);
+	return 0;
 }
 
 static snd_pcm_uframes_t fxs_alsa_pointer(struct snd_pcm_substream *substream)
@@ -1297,18 +1348,18 @@ static snd_pcm_uframes_t fxs_alsa_pointer(struct snd_pcm_substream *substream)
 }
 
 static const struct snd_pcm_ops fxs_alsa_ops = {
-	.open    = fxs_alsa_open,
-	.close   = fxs_alsa_close,
-	.prepare = fxs_alsa_prepare,
-	.trigger = fxs_alsa_trigger,
-	.pointer = fxs_alsa_pointer,
+	.open      = fxs_alsa_open,
+	.close     = fxs_alsa_close,
+	.prepare   = fxs_alsa_prepare,
+	.trigger   = fxs_alsa_trigger,
+	.sync_stop = fxs_alsa_sync_stop,
+	.pointer   = fxs_alsa_pointer,
 };
 
 static int fxs_alsa_register(struct rtl9617c_fxs *fxs)
 {
 	int ret;
 
-	spin_lock_init(&fxs->alsa_lock);
 	ret = snd_card_new(fxs->dev, -1, "rtl9617cfxs", THIS_MODULE, 0, &fxs->card);
 	if (ret)
 		return ret;
@@ -1381,11 +1432,13 @@ static void fxs_recover_after_pclk_loss_locked(struct rtl9617c_fxs *fxs)
 	unsigned long flags;
 	int ret;
 
-	if (fxs->stopping)
+	if (READ_ONCE(fxs->stopping))
 		return;
 
+	mutex_lock(&fxs->timer_lock);
 	hrtimer_cancel(&fxs->pcm_timer);
 	ssp0_dma_stop(fxs);
+	mutex_unlock(&fxs->timer_lock);
 
 	if (fxs->slic_type == FXS_SLIC_PEF31001) {
 		ret = fxs_init_pef31001_locked(fxs);
@@ -1415,14 +1468,16 @@ static void fxs_recover_after_pclk_loss_locked(struct rtl9617c_fxs *fxs)
 	fxs->tx_fifo.head = fxs->tx_fifo.tail = 0;
 	spin_unlock_irqrestore(&fxs->pcm_lock, flags);
 
-	fxs->pclk_lost = false;
+	WRITE_ONCE(fxs->pclk_lost, false);
 	fxs->pclk_stall_cnt = 0;
 	fxs->dxs_dead_cnt = 0;
 	fxs->last_poll_rx_frames = READ_ONCE(fxs->rx_frames);
 
-	if (!fxs->stopping)
+	mutex_lock(&fxs->timer_lock);
+	if (!READ_ONCE(fxs->stopping) && READ_ONCE(fxs->dma_running))
 		hrtimer_start(&fxs->pcm_timer, ktime_set(0, PCM_TIMER_NS),
 			      HRTIMER_MODE_REL);
+	mutex_unlock(&fxs->timer_lock);
 
 	dev_info(fxs->dev,
 		 "SSP0 clock restored after PON SerDes reset; %s re-initialized cleanly\n",
@@ -1593,8 +1648,16 @@ out_resched:
 
 static int fxs_cdev_open(struct inode *inode, struct file *filp)
 {
-	struct rtl9617c_fxs *fxs = container_of(inode->i_cdev, struct rtl9617c_fxs, cdev);
+	struct rtl9617c_fxs *fxs;
 	unsigned long flags;
+
+	spin_lock_irqsave(&fxs_dev_lock, flags);
+	fxs = fxs_active_dev;
+	if (!fxs || READ_ONCE(fxs->removed) || !kref_get_unless_zero(&fxs->kref))
+		fxs = NULL;
+	spin_unlock_irqrestore(&fxs_dev_lock, flags);
+	if (!fxs)
+		return -ENODEV;
 
 	filp->private_data = fxs;
 	if (atomic_inc_return(&fxs->open_count) == 1) {
@@ -1611,6 +1674,7 @@ static int fxs_cdev_release(struct inode *inode, struct file *filp)
 	struct rtl9617c_fxs *fxs = filp->private_data;
 
 	atomic_dec(&fxs->open_count);
+	kref_put(&fxs->kref, fxs_kref_release);
 	return 0;
 }
 
@@ -1630,6 +1694,10 @@ static ssize_t fxs_cdev_read(struct file *filp, char __user *ubuf, size_t count,
 		size_t avail, i;
 
 		spin_lock_irqsave(&fxs->pcm_lock, flags);
+		if (fxs->removed) {
+			spin_unlock_irqrestore(&fxs->pcm_lock, flags);
+			return done ? (ssize_t)(done * sizeof(s16)) : -ENODEV;
+		}
 		avail = fifo_count(&fxs->rx_fifo);
 		if (avail == 0) {
 			spin_unlock_irqrestore(&fxs->pcm_lock, flags);
@@ -1638,9 +1706,13 @@ static ssize_t fxs_cdev_read(struct file *filp, char __user *ubuf, size_t count,
 			if (filp->f_flags & O_NONBLOCK)
 				return -EAGAIN;
 			if (wait_event_interruptible(fxs->rx_wq,
-						     fifo_count(&fxs->rx_fifo) > 0 || fxs->stopping))
+						     fifo_count(&fxs->rx_fifo) > 0 ||
+						     READ_ONCE(fxs->stopping) ||
+						     READ_ONCE(fxs->removed)))
 				return -ERESTARTSYS;
-			if (fxs->stopping)
+			if (READ_ONCE(fxs->removed))
+				return -ENODEV;
+			if (READ_ONCE(fxs->stopping))
 				return 0;
 			continue;
 		}
@@ -1680,6 +1752,10 @@ static ssize_t fxs_cdev_write(struct file *filp, const char __user *ubuf, size_t
 
 		for (i = 0; i < chunk; ) {
 			spin_lock_irqsave(&fxs->pcm_lock, flags);
+			if (fxs->removed) {
+				spin_unlock_irqrestore(&fxs->pcm_lock, flags);
+				return (done + i) ? (ssize_t)((done + i) * sizeof(s16)) : -ENODEV;
+			}
 			space = fifo_space(&fxs->tx_fifo);
 			if (space == 0) {
 				spin_unlock_irqrestore(&fxs->pcm_lock, flags);
@@ -1688,9 +1764,13 @@ static ssize_t fxs_cdev_write(struct file *filp, const char __user *ubuf, size_t
 				if (filp->f_flags & O_NONBLOCK)
 					return -EAGAIN;
 				if (wait_event_interruptible(fxs->tx_wq,
-							     fifo_space(&fxs->tx_fifo) > 0 || fxs->stopping))
+							     fifo_space(&fxs->tx_fifo) > 0 ||
+							     READ_ONCE(fxs->stopping) ||
+							     READ_ONCE(fxs->removed)))
 					return (done + i) ? (ssize_t)((done + i) * sizeof(s16)) : -ERESTARTSYS;
-				if (fxs->stopping)
+				if (READ_ONCE(fxs->removed))
+					return (done + i) ? (ssize_t)((done + i) * sizeof(s16)) : -ENODEV;
+				if (READ_ONCE(fxs->stopping))
 					return (ssize_t)((done + i) * sizeof(s16));
 				continue;
 			}
@@ -1717,6 +1797,10 @@ static __poll_t fxs_cdev_poll(struct file *filp, poll_table *wait)
 	poll_wait(filp, &fxs->tx_wq, wait);
 
 	spin_lock_irqsave(&fxs->pcm_lock, flags);
+	if (fxs->removed) {
+		spin_unlock_irqrestore(&fxs->pcm_lock, flags);
+		return EPOLLERR | EPOLLHUP;
+	}
 	if (fifo_count(&fxs->rx_fifo) > 0)
 		mask |= EPOLLIN | EPOLLRDNORM;
 	if (fifo_space(&fxs->tx_fifo) > 0)
@@ -1729,11 +1813,18 @@ static __poll_t fxs_cdev_poll(struct file *filp, poll_table *wait)
 static long fxs_cdev_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
 {
 	struct rtl9617c_fxs *fxs = filp->private_data;
+	unsigned long flags;
 	int val;
 
 	switch (cmd) {
 	case FXS_IOC_GET_HOOK:
-		val = fxs->hook_off ? 1 : 0;
+		spin_lock_irqsave(&fxs->pcm_lock, flags);
+		if (fxs->removed) {
+			spin_unlock_irqrestore(&fxs->pcm_lock, flags);
+			return -ENODEV;
+		}
+		val = READ_ONCE(fxs->hook_off) ? 1 : 0;
+		spin_unlock_irqrestore(&fxs->pcm_lock, flags);
 		return put_user(val, (int __user *)arg);
 	case FXS_IOC_SET_STATE:
 		if (get_user(val, (int __user *)arg))
@@ -1741,6 +1832,10 @@ static long fxs_cdev_ioctl(struct file *filp, unsigned int cmd, unsigned long ar
 		if (val < FXS_ST_DISCONNECT || val > FXS_ST_RING)
 			return -EINVAL;
 		mutex_lock(&fxs->spi_lock);
+		if (fxs->removed) {
+			mutex_unlock(&fxs->spi_lock);
+			return -ENODEV;
+		}
 		fxs->ring_mode = (val == FXS_ST_RING) ? FXS_RING_CONT : FXS_RING_OFF;
 		fxs_apply_hw_state_locked(fxs, (enum fxs_line_state)val);
 		mutex_unlock(&fxs->spi_lock);
@@ -1751,6 +1846,10 @@ static long fxs_cdev_ioctl(struct file *filp, unsigned int cmd, unsigned long ar
 		if (val < FXS_RING_OFF || val > FXS_RING_CONT)
 			return -EINVAL;
 		mutex_lock(&fxs->spi_lock);
+		if (fxs->removed) {
+			mutex_unlock(&fxs->spi_lock);
+			return -ENODEV;
+		}
 		fxs->ring_mode = (enum fxs_ring_mode)val;
 		if (val == FXS_RING_OFF) {
 			fxs_apply_hw_state_locked(fxs, fxs->hook_off ? FXS_ST_ACTIVE : FXS_ST_STANDBY);
@@ -1766,12 +1865,27 @@ static long fxs_cdev_ioctl(struct file *filp, unsigned int cmd, unsigned long ar
 			return -EFAULT;
 		if (val < FXS_TONE_OFF || val > FXS_TONE_1KHZ)
 			return -EINVAL;
-		fxs_set_tone_internal(fxs, (enum fxs_tone_mode)val);
+		spin_lock_irqsave(&fxs->pcm_lock, flags);
+		if (fxs->removed) {
+			spin_unlock_irqrestore(&fxs->pcm_lock, flags);
+			return -ENODEV;
+		}
+		if (fxs->tone_mode != (enum fxs_tone_mode)val) {
+			fxs->tone_mode = (enum fxs_tone_mode)val;
+			fxs->tone_phase1 = 0;
+			fxs->tone_phase2 = 0;
+			fxs->tone_sample_cnt = 0;
+		}
+		spin_unlock_irqrestore(&fxs->pcm_lock, flags);
 		return 0;
 	case FXS_IOC_SET_LOOPBACK:
 		if (get_user(val, (int __user *)arg))
 			return -EFAULT;
 		mutex_lock(&fxs->spi_lock);
+		if (fxs->removed) {
+			mutex_unlock(&fxs->spi_lock);
+			return -ENODEV;
+		}
 		fxs_apply_loopback_locked(fxs, !!val);
 		mutex_unlock(&fxs->spi_lock);
 		return 0;
@@ -1781,6 +1895,10 @@ static long fxs_cdev_ioctl(struct file *filp, unsigned int cmd, unsigned long ar
 		if (val < FXS_AC_600R || val > FXS_AC_RAW)
 			return -EINVAL;
 		mutex_lock(&fxs->spi_lock);
+		if (fxs->removed) {
+			mutex_unlock(&fxs->spi_lock);
+			return -ENODEV;
+		}
 		fxs_apply_ac_profile_locked(fxs, (enum fxs_ac_profile)val);
 		mutex_unlock(&fxs->spi_lock);
 		return 0;
@@ -2315,11 +2433,32 @@ static int fxs_activate_device(struct rtl9617c_fxs *fxs)
 	}
 
 	fxs->devt = fxs_base_devt;
-	cdev_init(&fxs->cdev, &fxs_cdev_fops);
-	fxs->cdev.owner = THIS_MODULE;
-	ret = cdev_add(&fxs->cdev, fxs->devt, 1);
-	if (ret)
+	fxs->cdev = cdev_alloc();
+	if (!fxs->cdev) {
+		ret = -ENOMEM;
 		goto err_powerdown;
+	}
+	fxs->cdev->ops = &fxs_cdev_fops;
+	fxs->cdev->owner = THIS_MODULE;
+	{
+		unsigned long dflags;
+
+		spin_lock_irqsave(&fxs_dev_lock, dflags);
+		fxs_active_dev = fxs;
+		spin_unlock_irqrestore(&fxs_dev_lock, dflags);
+	}
+	ret = cdev_add(fxs->cdev, fxs->devt, 1);
+	if (ret) {
+		unsigned long dflags;
+
+		spin_lock_irqsave(&fxs_dev_lock, dflags);
+		if (fxs_active_dev == fxs)
+			fxs_active_dev = NULL;
+		spin_unlock_irqrestore(&fxs_dev_lock, dflags);
+		kobject_put(&fxs->cdev->kobj);
+		fxs->cdev = NULL;
+		goto err_powerdown;
+	}
 
 	fxs->chrdev = device_create_with_groups(fxs_class, dev, fxs->devt, fxs,
 						fxs_groups, "fxs0");
@@ -2333,16 +2472,18 @@ static int fxs_activate_device(struct rtl9617c_fxs *fxs)
 	if (ret)
 		dev_warn(dev, "ALSA registration failed (%d); /dev/fxs0 still available\n", ret);
 
-	fxs->ready = true;
-	fxs->pclk_lost = false;
+	WRITE_ONCE(fxs->ready, true);
+	WRITE_ONCE(fxs->pclk_lost, false);
 	fxs->pclk_stall_cnt = 0;
 	fxs->dxs_dead_cnt = 0;
 	fxs->last_poll_rx_frames = READ_ONCE(fxs->rx_frames);
 
-	if (!fxs->stopping) {
+	mutex_lock(&fxs->timer_lock);
+	if (!READ_ONCE(fxs->stopping)) {
 		hrtimer_start(&fxs->pcm_timer, ktime_set(0, PCM_TIMER_NS), HRTIMER_MODE_REL);
 		schedule_delayed_work(&fxs->poll_work, msecs_to_jiffies(POLL_WORK_MS));
 	}
+	mutex_unlock(&fxs->timer_lock);
 
 	if (fxs->slic_type == FXS_SLIC_PEF31001) {
 		dev_info(dev, "ready: %s (FW=%u.%u.%u rev=0x%02x ch=%u PCM slot=%u, /dev/fxs0%s, PE0/PE1 free)\n",
@@ -2368,7 +2509,18 @@ static int fxs_activate_device(struct rtl9617c_fxs *fxs)
 	return 0;
 
 err_cdev:
-	cdev_del(&fxs->cdev);
+	{
+		unsigned long dflags;
+
+		spin_lock_irqsave(&fxs_dev_lock, dflags);
+		if (fxs_active_dev == fxs)
+			fxs_active_dev = NULL;
+		spin_unlock_irqrestore(&fxs_dev_lock, dflags);
+	}
+	if (fxs->cdev) {
+		cdev_del(fxs->cdev);
+		fxs->cdev = NULL;
+	}
 err_powerdown:
 	mutex_lock(&fxs->spi_lock);
 	fxs_powerdown_slic_locked(fxs);
@@ -2393,7 +2545,7 @@ static void fxs_init_work_fn(struct work_struct *work)
 						struct rtl9617c_fxs, init_work);
 	int ret;
 
-	if (fxs->stopping || fxs->ready)
+	if (READ_ONCE(fxs->stopping) || READ_ONCE(fxs->ready))
 		return;
 
 	if (!fxs_psds_clock_ready(fxs)) {
@@ -2403,15 +2555,24 @@ static void fxs_init_work_fn(struct work_struct *work)
 
 	/* Allow PON SerDes PLL & gearbox release to settle after PSDS_POWER rises */
 	msleep(300);
-	if (fxs->stopping || !fxs_psds_clock_ready(fxs)) {
-		if (!fxs->stopping)
+	if (READ_ONCE(fxs->stopping) || !fxs_psds_clock_ready(fxs)) {
+		if (!READ_ONCE(fxs->stopping))
 			schedule_delayed_work(&fxs->init_work, msecs_to_jiffies(500));
 		return;
 	}
 
 	ret = fxs_activate_device(fxs);
-	if (ret)
+	if (ret) {
+		if (ret == -ENODEV && !READ_ONCE(fxs->stopping) &&
+		    ++fxs->init_retries < INIT_PROBE_MAX_RETRIES) {
+			dev_info(fxs->dev,
+				 "deferred SLIC probe attempt %u/%u found no device; retrying asynchronously in %u ms\n",
+				 fxs->init_retries, INIT_PROBE_MAX_RETRIES, INIT_PROBE_RETRY_MS);
+			schedule_delayed_work(&fxs->init_work, msecs_to_jiffies(INIT_PROBE_RETRY_MS));
+			return;
+		}
 		dev_info(fxs->dev, "deferred SLIC probe completed with no device (%d)\n", ret);
+	}
 }
 
 static int rtl9617c_fxs_probe(struct platform_device *pdev)
@@ -2420,10 +2581,11 @@ static int rtl9617c_fxs_probe(struct platform_device *pdev)
 	struct rtl9617c_fxs *fxs;
 	int ret;
 
-	fxs = devm_kzalloc(dev, sizeof(*fxs), GFP_KERNEL);
+	fxs = kzalloc(sizeof(*fxs), GFP_KERNEL);
 	if (!fxs)
 		return -ENOMEM;
 
+	kref_init(&fxs->kref);
 	fxs->dev = dev;
 	fxs->auto_mode = true;
 	fxs->ac_profile = FXS_AC_600R;		/* 600-ohm flat: optimal for 56k modems & voice */
@@ -2431,7 +2593,11 @@ static int rtl9617c_fxs_probe(struct platform_device *pdev)
 	fxs->default_dial_tone = FXS_TONE_DIAL;	/* 450 Hz CN (switchable to us_dial / jp_dial) */
 	fxs->dxs_hook_evt = -1;
 	mutex_init(&fxs->spi_lock);
+	mutex_init(&fxs->timer_lock);
 	spin_lock_init(&fxs->pcm_lock);
+#if IS_ENABLED(CONFIG_SND_PCM)
+	spin_lock_init(&fxs->alsa_lock);
+#endif
 	init_waitqueue_head(&fxs->rx_wq);
 	init_waitqueue_head(&fxs->tx_wq);
 	INIT_DELAYED_WORK(&fxs->init_work, fxs_init_work_fn);
@@ -2442,13 +2608,15 @@ static int rtl9617c_fxs_probe(struct platform_device *pdev)
 
 	ret = dma_coerce_mask_and_coherent(dev, DMA_BIT_MASK(32));
 	if (ret)
-		return ret;
+		goto err_free;
 
 	fxs->req_type = fxs_parse_slic_type(dev);
 	fxs->reset_gpio = devm_gpiod_get_optional(dev, "reset", GPIOD_OUT_LOW);
-	if (IS_ERR(fxs->reset_gpio))
-		return dev_err_probe(dev, PTR_ERR(fxs->reset_gpio),
-				     "failed to acquire SLIC reset GPIO\n");
+	if (IS_ERR(fxs->reset_gpio)) {
+		ret = dev_err_probe(dev, PTR_ERR(fxs->reset_gpio),
+				    "failed to acquire SLIC reset GPIO\n");
+		goto err_free;
+	}
 
 	fxs->gpio2_clear_mask = (fxs->req_type == FXS_SLIC_PEF31001 ||
 				 (fxs->req_type == FXS_SLIC_AUTO && fxs->reset_gpio)) ?
@@ -2493,8 +2661,23 @@ static int rtl9617c_fxs_probe(struct platform_device *pdev)
 	}
 
 	ret = fxs_activate_device(fxs);
-	if (ret)
+	if (ret) {
+		/*
+		 * If the board DTB explicitly enables FXS, schedule bounded
+		 * asynchronous retries via system_wq so slow SLIC POR or a
+		 * secondary PON SerDes reset never causes permanent probe loss,
+		 * while adding zero delay to synchronous boot.
+		 */
+		if (ret == -ENODEV && dev->of_node) {
+			fxs->init_retries = 1;
+			dev_info(dev,
+				 "SLIC not ready during early boot; scheduling async retry (%u/%u)\n",
+				 fxs->init_retries, INIT_PROBE_MAX_RETRIES);
+			schedule_delayed_work(&fxs->init_work, msecs_to_jiffies(INIT_PROBE_RETRY_MS));
+			return 0;
+		}
 		goto err_dma;
+	}
 
 	return 0;
 
@@ -2514,6 +2697,9 @@ err_unmap:
 	if (fxs->spi)     iounmap(fxs->spi);
 	if (fxs->pinctrl)   iounmap(fxs->pinctrl);
 	if (fxs->psds_init) iounmap(fxs->psds_init);
+err_free:
+	platform_set_drvdata(pdev, NULL);
+	kref_put(&fxs->kref, fxs_kref_release);
 	return ret;
 }
 
@@ -2521,20 +2707,48 @@ static void rtl9617c_fxs_remove(struct platform_device *pdev)
 {
 	struct rtl9617c_fxs *fxs = platform_get_drvdata(pdev);
 	struct device *dev = &pdev->dev;
+	unsigned long flags;
 
-	fxs->stopping = true;
-	cancel_delayed_work_sync(&fxs->init_work);
-	hrtimer_cancel(&fxs->pcm_timer);
-	cancel_delayed_work_sync(&fxs->poll_work);
+	if (!fxs)
+		return;
+
+	spin_lock_irqsave(&fxs_dev_lock, flags);
+	if (fxs_active_dev == fxs)
+		fxs_active_dev = NULL;
+	spin_unlock_irqrestore(&fxs_dev_lock, flags);
+
+	WRITE_ONCE(fxs->stopping, true);
+
+	/* Mark removed under both locks so open /dev/fxs0 handles fail with -ENODEV */
+	mutex_lock(&fxs->spi_lock);
+	WRITE_ONCE(fxs->removed, true);
+	mutex_unlock(&fxs->spi_lock);
+
+	spin_lock_irqsave(&fxs->pcm_lock, flags);
+	WRITE_ONCE(fxs->removed, true);
+	spin_unlock_irqrestore(&fxs->pcm_lock, flags);
+
 	wake_up_interruptible_all(&fxs->rx_wq);
 	wake_up_interruptible_all(&fxs->tx_wq);
+
+	cancel_delayed_work_sync(&fxs->init_work);
+	cancel_delayed_work_sync(&fxs->poll_work);
+
+	mutex_lock(&fxs->timer_lock);
+	hrtimer_cancel(&fxs->pcm_timer);
+	mutex_unlock(&fxs->timer_lock);
 
 	if (fxs->ready) {
 		fxs_alsa_unregister(fxs);
 
-		if (fxs->chrdev)
+		if (fxs->chrdev) {
 			device_destroy(fxs_class, fxs->devt);
-		cdev_del(&fxs->cdev);
+			fxs->chrdev = NULL;
+		}
+		if (fxs->cdev) {
+			cdev_del(fxs->cdev);
+			fxs->cdev = NULL;
+		}
 
 		mutex_lock(&fxs->spi_lock);
 		if (fxs->led_trig)
@@ -2567,6 +2781,9 @@ static void rtl9617c_fxs_remove(struct platform_device *pdev)
 	iounmap(fxs->pinctrl);
 	if (fxs->psds_init)
 		iounmap(fxs->psds_init);
+
+	platform_set_drvdata(pdev, NULL);
+	kref_put(&fxs->kref, fxs_kref_release);
 
 	dev_info(dev, "unloaded cleanly\n");
 }

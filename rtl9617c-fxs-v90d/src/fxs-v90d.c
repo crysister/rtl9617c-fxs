@@ -68,10 +68,16 @@ enum fxs_tone_mode {
 	FXS_TONE_1KHZ     = 7,
 };
 
+#define FXS_RUN_DIR             "/var/run/rtl9617c-fxs"
+#define FXS_DEFAULT_PPPD_LOG    FXS_RUN_DIR "/fxs-pppd.log"
+#define FXS_DEFAULT_PPP_IFNAME  "ppp-fxs0"
+#define FXS_DBM0_MIN            (-40)
+#define FXS_DBM0_MAX            0
+
 #define SAMPLE_RATE             8000
 #define BLOCK_SAMPLES           80      /* 10 ms */
 #define DTMF_BLOCK_SAMPLES      160     /* 20 ms */
-#define MAX_REC_BLOCKS          12000   /* 120 s (~2.88 MB cap for /tmp) */
+#define MAX_REC_BLOCKS          12000   /* 120 s (~2.88 MB cap for tmpfs) */
 
 struct opts {
 	int         dial_tone;
@@ -92,9 +98,11 @@ struct opts {
 	int         mode_echo;
 	int         verbose;
 	int         http_port;
+	const char *http_bind;
 	const char *local_ip;
 	const char *remote_ip;
 	const char *dns_ip;
+	const char *ppp_ifname;
 	const char *rec_path;
 	const char *pppd_log;
 };
@@ -179,12 +187,77 @@ static int sysfs_read_hook(void)
 	return atoi(buf) ? 1 : 0;
 }
 
+static int ensure_runtime_dir(const char *dir)
+{
+	struct stat st;
+
+	if (mkdir(dir, 0700) < 0 && errno != EEXIST)
+		return -1;
+	if (lstat(dir, &st) < 0 || !S_ISDIR(st.st_mode))
+		return -1;
+	if (st.st_uid != geteuid())
+		return -1;
+	if (chmod(dir, 0700) < 0)
+		return -1;
+	return 0;
+}
+
+static int open_secure_file(const char *path, int extra_flags)
+{
+	struct stat st;
+	int fd;
+
+	if (!path || !path[0])
+		return -1;
+	if (strncmp(path, FXS_RUN_DIR "/", sizeof(FXS_RUN_DIR)) == 0) {
+		if (ensure_runtime_dir(FXS_RUN_DIR) < 0)
+			return -1;
+	}
+	fd = open(path, O_WRONLY | O_CREAT | O_NOFOLLOW | O_CLOEXEC | extra_flags, 0600);
+	if (fd < 0)
+		return -1;
+	if (fstat(fd, &st) < 0 || !S_ISREG(st.st_mode)) {
+		close(fd);
+		errno = EINVAL;
+		return -1;
+	}
+	(void)fchmod(fd, 0600);
+	return fd;
+}
+
+static bool valid_ipv4(const char *s)
+{
+	struct in_addr a;
+	return s && s[0] && inet_pton(AF_INET, s, &a) == 1;
+}
+
+static bool valid_ifname(const char *s)
+{
+	size_t n;
+	if (!s || !s[0])
+		return false;
+	n = strlen(s);
+	if (n >= 16)
+		return false;
+	if (!((s[0] >= 'a' && s[0] <= 'z') || (s[0] >= 'A' && s[0] <= 'Z')))
+		return false;
+	for (size_t i = 0; i < n; i++) {
+		char c = s[i];
+		if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+		      (c >= '0' && c <= '9') || c == '-' || c == '_'))
+			return false;
+	}
+	return true;
+}
+
 /* dBm0 -> v90m_cfg.tx_level RMS (0 dBm0 = 15770 on V.90 Table 1 scale) */
 static int level_rms(int dbm0)
 {
 	int32_t v = 15770;
-	if (dbm0 > 0)
-		dbm0 = 0;
+	if (dbm0 > FXS_DBM0_MAX)
+		dbm0 = FXS_DBM0_MAX;
+	if (dbm0 < FXS_DBM0_MIN)
+		dbm0 = FXS_DBM0_MIN;
 	for (; dbm0 < 0; dbm0++)
 		v = (v * 29205 + 16384) >> 15;
 	return (int)v;
@@ -345,6 +418,18 @@ static int spawn_pppd(struct call_ctx *ctx)
 
 	snprintf(ip_pair, sizeof(ip_pair), "%s:%s", ctx->opt->local_ip, ctx->opt->remote_ip);
 
+	bool use_pppd_log = false;
+	if (ctx->opt->pppd_log && ctx->opt->pppd_log[0]) {
+		int lfd = open_secure_file(ctx->opt->pppd_log, O_APPEND);
+		if (lfd >= 0) {
+			close(lfd);
+			use_pppd_log = true;
+		} else {
+			LOG("[CALL #%d] WARN: refusing unsafe pppd log path %s: %s",
+			    ctx->call_id, ctx->opt->pppd_log, strerror(errno));
+		}
+	}
+
 	pid = fork();
 	if (pid < 0) {
 		LOG("[CALL #%d] fork failed: %s", ctx->call_id, strerror(errno));
@@ -366,7 +451,7 @@ static int spawn_pppd(struct call_ctx *ctx)
 		if (sv[1] > STDERR_FILENO)
 			close(sv[1]);
 
-		const char *argv[32];
+		const char *argv[40];
 		int i = 0;
 		argv[i++] = "pppd";
 		argv[i++] = "notty";
@@ -388,12 +473,16 @@ static int spawn_pppd(struct call_ctx *ctx)
 		argv[i++] = "1500";
 		argv[i++] = "mru";
 		argv[i++] = "1500";
+		if (ctx->opt->ppp_ifname && ctx->opt->ppp_ifname[0]) {
+			argv[i++] = "ifname";
+			argv[i++] = ctx->opt->ppp_ifname;
+		}
 		argv[i++] = ip_pair;
 		if (ctx->opt->dns_ip && ctx->opt->dns_ip[0]) {
 			argv[i++] = "ms-dns";
 			argv[i++] = ctx->opt->dns_ip;
 		}
-		if (ctx->opt->pppd_log && ctx->opt->pppd_log[0]) {
+		if (use_pppd_log) {
 			argv[i++] = "logfile";
 			argv[i++] = ctx->opt->pppd_log;
 		}
@@ -802,7 +891,15 @@ static void handle_call(const struct opts *opt, int call_id)
 	}
 
 	if (opt->rec_path && opt->rec_path[0]) {
-		rec_fp = fopen(opt->rec_path, "wbe");
+		int rfd = open_secure_file(opt->rec_path, O_TRUNC);
+		if (rfd >= 0) {
+			rec_fp = fdopen(rfd, "wb");
+			if (!rec_fp)
+				close(rfd);
+		} else {
+			LOG("[CALL #%d] WARN: failed to open recording %s safely: %s",
+			    call_id, opt->rec_path, strerror(errno));
+		}
 		if (rec_fp) {
 			fwrite("V90DLIN1", 1, 8, rec_fp);
 			LOG("[CALL #%d] Recording V90DLIN1 to %s (max %ds)",
@@ -1109,8 +1206,11 @@ static void usage(const char *prog)
 		"  -N <ip>                        MS-DNS IP pushed to client (default: 192.168.1.1)\n"
 		"  -W <ms>                        Blind-dial wait with no DTMF (default: 2500)\n"
 		"  -T <ms>                        Post-DTMF silence before answer (default: 700)\n"
-		"  -w <file>                      Save V90DLIN1 call recording (e.g. /tmp/call.raw)\n"
+		"  -w <file>                      Save V90DLIN1 call recording (e.g. /var/run/rtl9617c-fxs/last_call.raw)\n"
+		"  -P <file>                      pppd log file path (default: " FXS_DEFAULT_PPPD_LOG ")\n"
+		"  -I <ifname>                    PPP interface name (default: " FXS_DEFAULT_PPP_IFNAME ")\n"
 		"  -H <port>                      Built-in HTTP live audio monitor port (default: 8056, 0=off)\n"
+		"  -B <addr>                      HTTP monitor bind IPv4 address (default: 127.0.0.1)\n"
 		"  -v                             Verbose handshake & 5s link stats\n",
 		prog);
 }
@@ -1136,11 +1236,13 @@ int main(int argc, char **argv)
 		.mode_echo       = 0,
 		.verbose         = 0,
 		.http_port       = 8056,
+		.http_bind       = "127.0.0.1",
 		.local_ip        = "192.168.1.250",
 		.remote_ip       = "192.168.1.251",
 		.dns_ip          = "192.168.1.1",
+		.ppp_ifname      = FXS_DEFAULT_PPP_IFNAME,
 		.rec_path        = NULL,
-		.pppd_log        = "/tmp/fxs-pppd.log",
+		.pppd_log        = FXS_DEFAULT_PPPD_LOG,
 	};
 	int call_id = 0;
 
@@ -1172,7 +1274,10 @@ int main(int argc, char **argv)
 		} else if (!strcmp(argv[i], "-k")) {
 			opt.k56 = 1;
 		} else if (!strcmp(argv[i], "-l") && i + 1 < argc) {
-			opt.dbm0 = atoi(argv[++i]);
+			long v = strtol(argv[++i], NULL, 10);
+			if (v < FXS_DBM0_MIN) v = FXS_DBM0_MIN;
+			if (v > FXS_DBM0_MAX) v = FXS_DBM0_MAX;
+			opt.dbm0 = (int)v;
 		} else if (!strcmp(argv[i], "-D") && i + 1 < argc) {
 			opt.max_down = atoi(argv[++i]);
 		} else if (!strcmp(argv[i], "-U") && i + 1 < argc) {
@@ -1186,10 +1291,18 @@ int main(int argc, char **argv)
 			else { fprintf(stderr, "Unknown mode: %s\n", m); return 2; }
 		} else if (!strcmp(argv[i], "-L") && i + 1 < argc) {
 			opt.local_ip = argv[++i];
+			if (!valid_ipv4(opt.local_ip)) { fprintf(stderr, "Invalid local IP: %s\n", opt.local_ip); return 2; }
 		} else if (!strcmp(argv[i], "-R") && i + 1 < argc) {
 			opt.remote_ip = argv[++i];
+			if (!valid_ipv4(opt.remote_ip)) { fprintf(stderr, "Invalid remote IP: %s\n", opt.remote_ip); return 2; }
 		} else if (!strcmp(argv[i], "-N") && i + 1 < argc) {
 			opt.dns_ip = argv[++i];
+			if (opt.dns_ip[0] && !valid_ipv4(opt.dns_ip)) { fprintf(stderr, "Invalid DNS IP: %s\n", opt.dns_ip); return 2; }
+		} else if (!strcmp(argv[i], "-I") && i + 1 < argc) {
+			opt.ppp_ifname = argv[++i];
+			if (!valid_ifname(opt.ppp_ifname)) { fprintf(stderr, "Invalid PPP ifname: %s\n", opt.ppp_ifname); return 2; }
+		} else if (!strcmp(argv[i], "-P") && i + 1 < argc) {
+			opt.pppd_log = argv[++i];
 		} else if (!strcmp(argv[i], "-W") && i + 1 < argc) {
 			opt.wait_no_dtmf_ms = atoi(argv[++i]);
 		} else if (!strcmp(argv[i], "-T") && i + 1 < argc) {
@@ -1197,7 +1310,12 @@ int main(int argc, char **argv)
 		} else if (!strcmp(argv[i], "-w") && i + 1 < argc) {
 			opt.rec_path = argv[++i];
 		} else if (!strcmp(argv[i], "-H") && i + 1 < argc) {
-			opt.http_port = atoi(argv[++i]);
+			long p = strtol(argv[++i], NULL, 10);
+			if (p < 0 || p > 65535) { fprintf(stderr, "Invalid HTTP port: %ld\n", p); return 2; }
+			opt.http_port = (int)p;
+		} else if (!strcmp(argv[i], "-B") && i + 1 < argc) {
+			opt.http_bind = argv[++i];
+			if (!valid_ipv4(opt.http_bind)) { fprintf(stderr, "Invalid HTTP bind address: %s\n", opt.http_bind); return 2; }
 		} else if (!strcmp(argv[i], "-v")) {
 			opt.verbose = 1;
 		} else if (!strcmp(argv[i], "-h") || !strcmp(argv[i], "--help")) {
@@ -1213,6 +1331,8 @@ int main(int argc, char **argv)
 	if (opt.max_up == 0)
 		opt.max_up = (!opt.v34_only && opt.v92) ? 48000 : 33600;
 
+	(void)ensure_runtime_dir(FXS_RUN_DIR);
+
 	signal(SIGINT, on_sig);
 	signal(SIGTERM, on_sig);
 	signal(SIGPIPE, SIG_IGN);
@@ -1227,10 +1347,12 @@ int main(int argc, char **argv)
 	sysfs_write_str("state", "standby");
 
 	if (opt.http_port > 0) {
-		if (fxs_mon_start(opt.http_port, opt.rec_path, opt.alaw) == 0)
-			LOG("Live Web Audio monitor ready at http://0.0.0.0:%d/ (and /stream.wav, /last.wav)", opt.http_port);
+		if (fxs_mon_start(opt.http_port, opt.http_bind, opt.rec_path, opt.alaw) == 0)
+			LOG("Live Web Audio monitor ready at http://%s:%d/ (and /stream.wav, /last.wav)",
+			    opt.http_bind, opt.http_port);
 		else
-			LOG("WARN: failed to start HTTP monitor on port %d: %s", opt.http_port, strerror(errno));
+			LOG("WARN: failed to start HTTP monitor on %s:%d: %s",
+			    opt.http_bind, opt.http_port, strerror(errno));
 	}
 
 	LOG("fxs-v90d ready (libv90modem %s, mode=%s, %s, %s, ip=%s:%s, dns=%s)",

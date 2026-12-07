@@ -16,6 +16,7 @@
 
 #include <arpa/inet.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <pthread.h>
@@ -26,20 +27,36 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
-#define MON_RING_SIZE   16384u  /* 2.048 s @ 8 kHz (power of 2) */
-#define MON_RING_MASK   (MON_RING_SIZE - 1u)
-#define MON_MAX_CLIENTS 4
+#define MON_RING_SIZE        16384u  /* 2.048 s @ 8 kHz (power of 2) */
+#define MON_RING_MASK        (MON_RING_SIZE - 1u)
+#define MON_MAX_CLIENTS      8
+#define MON_MAX_REC_BLOCKS   1000000u /* ~160 MB WAV cap, prevents 32-bit size overflow */
+#define MON_SOCK_TIMEOUT_SEC 5
+
+enum mon_slot_state {
+	MON_SLOT_FREE = 0,
+	MON_SLOT_RUNNING = 1,
+	MON_SLOT_DONE = 2,
+};
+
+struct mon_client_slot {
+	enum mon_slot_state state;
+	int fd;
+	pthread_t tid;
+};
 
 static int16_t          g_ring[MON_RING_SIZE];
 static uint32_t         g_wp = 0;
 static int              g_data_mute = 0;
-static volatile int     g_running = 0;
+static int              g_running = 0;
 static int              g_srv_fd = -1;
 static pthread_t        g_srv_tid;
 static int              g_srv_started = 0;
-static int              g_active_clients = 0;
 static char             g_rec_path[256] = "";
 static int              g_alaw = 0;
+
+static pthread_mutex_t        g_cli_lock = PTHREAD_MUTEX_INITIALIZER;
+static struct mon_client_slot g_clients[MON_MAX_CLIENTS];
 
 static pthread_mutex_t  g_st_lock = PTHREAD_MUTEX_INITIALIZER;
 static struct fxs_mon_status g_status;
@@ -240,14 +257,74 @@ static const char INDEX_HTML[] =
 "drawScope();pollStatus();setInterval(pollStatus,500);"
 "</script></body></html>";
 
+static void json_escape(char *dst, size_t dst_sz, const char *src)
+{
+	size_t o = 0;
+
+	if (!dst || dst_sz == 0)
+		return;
+	if (!src) {
+		dst[0] = '\0';
+		return;
+	}
+	for (size_t i = 0; src[i] != '\0'; i++) {
+		unsigned char c = (unsigned char)src[i];
+		const char *esc = NULL;
+		char ubuf[7];
+
+		if (c == '"')
+			esc = "\\\"";
+		else if (c == '\\')
+			esc = "\\\\";
+		else if (c == '\b')
+			esc = "\\b";
+		else if (c == '\f')
+			esc = "\\f";
+		else if (c == '\n')
+			esc = "\\n";
+		else if (c == '\r')
+			esc = "\\r";
+		else if (c == '\t')
+			esc = "\\t";
+		else if (c < 0x20u) {
+			snprintf(ubuf, sizeof(ubuf), "\\u%04x", (unsigned int)c);
+			esc = ubuf;
+		}
+
+		if (esc) {
+			size_t elen = strlen(esc);
+			if (o + elen >= dst_sz)
+				break;
+			memcpy(dst + o, esc, elen);
+			o += elen;
+		} else {
+			if (o + 1 >= dst_sz)
+				break;
+			dst[o++] = (char)c;
+		}
+	}
+	dst[o] = '\0';
+}
+
 static void handle_status_json(int fd)
 {
 	struct fxs_mon_status st;
-	char body[512], resp[768];
+	char esc_state[192], esc_dialed[384], esc_mod[192], esc_ec[288];
+	char body[1536], resp[512];
 
 	pthread_mutex_lock(&g_st_lock);
 	st = g_status;
 	pthread_mutex_unlock(&g_st_lock);
+
+	st.state[sizeof(st.state) - 1] = '\0';
+	st.dialed[sizeof(st.dialed) - 1] = '\0';
+	st.modulation[sizeof(st.modulation) - 1] = '\0';
+	st.ec[sizeof(st.ec) - 1] = '\0';
+
+	json_escape(esc_state, sizeof(esc_state), st.state);
+	json_escape(esc_dialed, sizeof(esc_dialed), st.dialed);
+	json_escape(esc_mod, sizeof(esc_mod), st.modulation);
+	json_escape(esc_ec, sizeof(esc_ec), st.ec);
 
 	int blen = snprintf(body, sizeof(body),
 		"{\"call_id\":%d,\"state\":\"%s\",\"dialed\":\"%s\","
@@ -255,27 +332,34 @@ static void handle_status_json(int fd)
 		"\"tx_bps\":%d,\"rx_bps\":%d,\"snr_db10\":%d,"
 		"\"rtd\":%d,\"echo_delay\":%d,"
 		"\"pty_rx\":%llu,\"pty_tx\":%llu}",
-		st.call_id, st.state, st.dialed,
-		st.modulation, st.ec,
+		st.call_id, esc_state, esc_dialed,
+		esc_mod, esc_ec,
 		st.tx_bps, st.rx_bps, st.snr_db10,
 		st.rtd, st.echo_delay,
 		(unsigned long long)st.pty_rx,
 		(unsigned long long)st.pty_tx);
+	if (blen < 0 || (size_t)blen >= sizeof(body)) {
+		const char *err = "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+		send_all(fd, err, strlen(err));
+		return;
+	}
 
 	int hlen = snprintf(resp, sizeof(resp),
 		"HTTP/1.1 200 OK\r\n"
 		"Content-Type: application/json\r\n"
-		"Access-Control-Allow-Origin: *\r\n"
 		"Cache-Control: no-store\r\n"
 		"Content-Length: %d\r\n"
 		"Connection: close\r\n\r\n", blen);
+	if (hlen < 0 || (size_t)hlen >= sizeof(resp))
+		return;
 
-	send_all(fd, resp, (size_t)hlen);
-	send_all(fd, body, (size_t)blen);
+	if (send_all(fd, resp, (size_t)hlen) == 0)
+		send_all(fd, body, (size_t)blen);
 }
 
 static void handle_last_wav(int fd)
 {
+	int rfd;
 	FILE *fp;
 	uint8_t magic[8];
 	struct stat st;
@@ -284,15 +368,29 @@ static void handle_last_wav(int fd)
 	int16_t rx[80], mix[80];
 	uint8_t tx_g711[80];
 
-	if (!g_rec_path[0] || stat(g_rec_path, &st) < 0 || st.st_size < 248) {
+	if (!g_rec_path[0]) {
 		const char *nf = "HTTP/1.1 404 Not Found\r\nContent-Length: 16\r\nConnection: close\r\n\r\nNo recording yet";
 		send_all(fd, nf, strlen(nf));
 		return;
 	}
 
-	fp = fopen(g_rec_path, "rb");
-	if (!fp) {
+	rfd = open(g_rec_path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+	if (rfd < 0) {
 		const char *nf = "HTTP/1.1 404 Not Found\r\nContent-Length: 16\r\nConnection: close\r\n\r\nNo recording yet";
+		send_all(fd, nf, strlen(nf));
+		return;
+	}
+	if (fstat(rfd, &st) < 0 || !S_ISREG(st.st_mode) || st.st_size < 248) {
+		close(rfd);
+		const char *nf = "HTTP/1.1 404 Not Found\r\nContent-Length: 16\r\nConnection: close\r\n\r\nNo recording yet";
+		send_all(fd, nf, strlen(nf));
+		return;
+	}
+
+	fp = fdopen(rfd, "rb");
+	if (!fp) {
+		close(rfd);
+		const char *nf = "HTTP/1.1 500 Error\r\nContent-Length: 14\r\nConnection: close\r\n\r\nInternal error";
 		send_all(fd, nf, strlen(nf));
 		return;
 	}
@@ -303,23 +401,30 @@ static void handle_last_wav(int fd)
 		return;
 	}
 
-	uint32_t blocks = (uint32_t)((st.st_size - 8) / 240);
-	uint32_t data_bytes = blocks * 80u * 2u;
+	uint64_t blocks64 = ((uint64_t)st.st_size - 8ULL) / 240ULL;
+	if (blocks64 > MON_MAX_REC_BLOCKS)
+		blocks64 = MON_MAX_REC_BLOCKS;
+	uint64_t data_bytes64 = blocks64 * 160ULL;
+	uint32_t data_bytes = (uint32_t)data_bytes64;
 	build_wav_header(hdr, data_bytes);
 
 	int hlen = snprintf(resp, sizeof(resp),
 		"HTTP/1.1 200 OK\r\n"
 		"Content-Type: audio/wav\r\n"
-		"Access-Control-Allow-Origin: *\r\n"
 		"Cache-Control: no-store\r\n"
-		"Content-Length: %u\r\n"
-		"Connection: close\r\n\r\n", data_bytes + 44u);
-	if (send_all(fd, resp, (size_t)hlen) < 0 || send_all(fd, hdr, sizeof(hdr)) < 0) {
+		"Content-Length: %llu\r\n"
+		"Connection: close\r\n\r\n",
+		(unsigned long long)(data_bytes64 + 44ULL));
+	if (hlen < 0 || (size_t)hlen >= sizeof(resp) ||
+	    send_all(fd, resp, (size_t)hlen) < 0 ||
+	    send_all(fd, hdr, sizeof(hdr)) < 0) {
 		fclose(fp);
 		return;
 	}
 
-	for (uint32_t b = 0; b < blocks; b++) {
+	for (uint64_t b = 0; b < blocks64; b++) {
+		if (!__atomic_load_n(&g_running, __ATOMIC_ACQUIRE))
+			break;
 		if (fread(rx, sizeof(int16_t), 80, fp) != 80 ||
 		    fread(tx_g711, 1, 80, fp) != 80)
 			break;
@@ -347,11 +452,11 @@ static void handle_stream(int fd, int wav, int mode_m1)
 	int hlen = snprintf(resp, sizeof(resp),
 		"HTTP/1.1 200 OK\r\n"
 		"Content-Type: %s\r\n"
-		"Access-Control-Allow-Origin: *\r\n"
 		"Cache-Control: no-store\r\n"
 		"Connection: close\r\n\r\n",
 		wav ? "audio/wav" : "application/octet-stream");
-	if (send_all(fd, resp, (size_t)hlen) < 0)
+	if (hlen < 0 || (size_t)hlen >= sizeof(resp) ||
+	    send_all(fd, resp, (size_t)hlen) < 0)
 		return;
 
 	if (wav) {
@@ -363,7 +468,7 @@ static void handle_stream(int fd, int wav, int mode_m1)
 
 	rp = __atomic_load_n(&g_wp, __ATOMIC_ACQUIRE);
 
-	while (g_running) {
+	while (__atomic_load_n(&g_running, __ATOMIC_ACQUIRE)) {
 		uint32_t wp = __atomic_load_n(&g_wp, __ATOMIC_ACQUIRE);
 		uint32_t avail = wp - rp;
 		int muted = mode_m1 ? __atomic_load_n(&g_data_mute, __ATOMIC_ACQUIRE) : 0;
@@ -396,6 +501,8 @@ static void handle_stream(int fd, int wav, int mode_m1)
 		} else {
 			/* Idle/standby: stream 20 ms of silence to keep browser AudioContext locked */
 			usleep(20000);
+			if (!__atomic_load_n(&g_running, __ATOMIC_ACQUIRE))
+				break;
 			wp = __atomic_load_n(&g_wp, __ATOMIC_ACQUIRE);
 			if (wp - rp < 160u) {
 				memset(out, 0, sizeof(out));
@@ -408,21 +515,18 @@ static void handle_stream(int fd, int wav, int mode_m1)
 
 static void *client_thread(void *arg)
 {
-	int fd = *(int *)arg;
-	free(arg);
+	struct mon_client_slot *slot = (struct mon_client_slot *)arg;
+	int fd = slot->fd;
 
 	char req[1024];
-	struct timeval tv = { .tv_sec = 3, .tv_usec = 0 };
+	struct timeval tv = { .tv_sec = MON_SOCK_TIMEOUT_SEC, .tv_usec = 0 };
 	setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+	setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
 
 	ssize_t n = recv(fd, req, sizeof(req) - 1, 0);
 	if (n <= 0)
 		goto done;
 	req[n] = '\0';
-
-	/* Remove receive timeout for long streaming */
-	tv.tv_sec = 0;
-	setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
 
 	char method[16] = "", path[256] = "";
 	if (sscanf(req, "%15s %255s", method, path) != 2 || strcmp(method, "GET") != 0) {
@@ -442,8 +546,9 @@ static void *client_thread(void *arg)
 			"Cache-Control: no-store\r\n"
 			"Content-Length: %zu\r\n"
 			"Connection: close\r\n\r\n", blen);
-		send_all(fd, hdr, (size_t)hlen);
-		send_all(fd, INDEX_HTML, blen);
+		if (hlen > 0 && (size_t)hlen < sizeof(hdr) &&
+		    send_all(fd, hdr, (size_t)hlen) == 0)
+			send_all(fd, INDEX_HTML, blen);
 	} else if (strncmp(path, "/status.json", 12) == 0) {
 		handle_status_json(fd);
 	} else if (strncmp(path, "/last.wav", 9) == 0) {
@@ -458,44 +563,75 @@ static void *client_thread(void *arg)
 	}
 
 done:
+	pthread_mutex_lock(&g_cli_lock);
+	slot->fd = -1;
+	slot->state = MON_SLOT_DONE;
+	pthread_mutex_unlock(&g_cli_lock);
 	close(fd);
-	__atomic_sub_fetch(&g_active_clients, 1, __ATOMIC_RELAXED);
 	return NULL;
+}
+
+static void reap_done_clients(void)
+{
+	for (int i = 0; i < MON_MAX_CLIENTS; i++) {
+		pthread_t tid;
+		int should_join = 0;
+
+		pthread_mutex_lock(&g_cli_lock);
+		if (g_clients[i].state == MON_SLOT_DONE) {
+			tid = g_clients[i].tid;
+			g_clients[i].state = MON_SLOT_FREE;
+			g_clients[i].fd = -1;
+			should_join = 1;
+		}
+		pthread_mutex_unlock(&g_cli_lock);
+
+		if (should_join)
+			pthread_join(tid, NULL);
+	}
 }
 
 static void *server_thread(void *arg)
 {
 	(void)arg;
-	while (g_running) {
+	while (__atomic_load_n(&g_running, __ATOMIC_ACQUIRE)) {
 		int cfd = accept(g_srv_fd, NULL, NULL);
 		if (cfd < 0) {
 			if (errno == EINTR)
 				continue;
-			if (!g_running)
+			if (!__atomic_load_n(&g_running, __ATOMIC_ACQUIRE))
 				break;
 			usleep(50000);
 			continue;
 		}
-		if (__atomic_add_fetch(&g_active_clients, 1, __ATOMIC_RELAXED) > MON_MAX_CLIENTS + 4) {
-			__atomic_sub_fetch(&g_active_clients, 1, __ATOMIC_RELAXED);
+
+		reap_done_clients();
+
+		int slot_idx = -1;
+		pthread_mutex_lock(&g_cli_lock);
+		for (int i = 0; i < MON_MAX_CLIENTS; i++) {
+			if (g_clients[i].state == MON_SLOT_FREE) {
+				slot_idx = i;
+				g_clients[i].state = MON_SLOT_RUNNING;
+				g_clients[i].fd = cfd;
+				break;
+			}
+		}
+		pthread_mutex_unlock(&g_cli_lock);
+
+		if (slot_idx < 0) {
 			close(cfd);
 			continue;
 		}
-		int *pfd = malloc(sizeof(int));
-		if (!pfd) {
-			__atomic_sub_fetch(&g_active_clients, 1, __ATOMIC_RELAXED);
-			close(cfd);
-			continue;
-		}
-		*pfd = cfd;
-		pthread_t tid;
+
 		pthread_attr_t attr;
 		pthread_attr_init(&attr);
-		pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
 		pthread_attr_setstacksize(&attr, 128 * 1024);
-		if (pthread_create(&tid, &attr, client_thread, pfd) != 0) {
-			__atomic_sub_fetch(&g_active_clients, 1, __ATOMIC_RELAXED);
-			free(pfd);
+		if (pthread_create(&g_clients[slot_idx].tid, &attr, client_thread, &g_clients[slot_idx]) != 0) {
+			pthread_mutex_lock(&g_cli_lock);
+			g_clients[slot_idx].state = MON_SLOT_FREE;
+			g_clients[slot_idx].fd = -1;
+			pthread_mutex_unlock(&g_cli_lock);
 			close(cfd);
 		}
 		pthread_attr_destroy(&attr);
@@ -503,30 +639,46 @@ static void *server_thread(void *arg)
 	return NULL;
 }
 
-int fxs_mon_start(int port, const char *rec_path, int alaw)
+int fxs_mon_start(int port, const char *bind_addr, const char *rec_path, int alaw)
 {
 	struct sockaddr_in addr;
+	const char *ip = (bind_addr && bind_addr[0]) ? bind_addr : "127.0.0.1";
 	int one = 1;
 
-	if (port <= 0)
+	if (port <= 0 || port > 65535)
 		return 0;
 
+	memset(&addr, 0, sizeof(addr));
+	addr.sin_family = AF_INET;
+	addr.sin_port = htons((uint16_t)port);
+	if (inet_pton(AF_INET, ip, &addr.sin_addr) != 1) {
+		errno = EINVAL;
+		return -1;
+	}
+
+	pthread_mutex_lock(&g_st_lock);
 	memset(&g_status, 0, sizeof(g_status));
 	snprintf(g_status.state, sizeof(g_status.state), "standby");
 	g_status.snr_db10 = -1;
+	pthread_mutex_unlock(&g_st_lock);
+
+	pthread_mutex_lock(&g_cli_lock);
+	for (int i = 0; i < MON_MAX_CLIENTS; i++) {
+		g_clients[i].state = MON_SLOT_FREE;
+		g_clients[i].fd = -1;
+	}
+	pthread_mutex_unlock(&g_cli_lock);
+
 	g_alaw = alaw;
 	if (rec_path && rec_path[0])
 		snprintf(g_rec_path, sizeof(g_rec_path), "%s", rec_path);
+	else
+		g_rec_path[0] = '\0';
 
 	g_srv_fd = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
 	if (g_srv_fd < 0)
 		return -1;
 	setsockopt(g_srv_fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
-
-	memset(&addr, 0, sizeof(addr));
-	addr.sin_family = AF_INET;
-	addr.sin_addr.s_addr = htonl(INADDR_ANY);
-	addr.sin_port = htons((uint16_t)port);
 
 	if (bind(g_srv_fd, (struct sockaddr *)&addr, sizeof(addr)) < 0 ||
 	    listen(g_srv_fd, 8) < 0) {
@@ -535,9 +687,9 @@ int fxs_mon_start(int port, const char *rec_path, int alaw)
 		return -1;
 	}
 
-	g_running = 1;
+	__atomic_store_n(&g_running, 1, __ATOMIC_RELEASE);
 	if (pthread_create(&g_srv_tid, NULL, server_thread, NULL) != 0) {
-		g_running = 0;
+		__atomic_store_n(&g_running, 0, __ATOMIC_RELEASE);
 		close(g_srv_fd);
 		g_srv_fd = -1;
 		return -1;
@@ -548,7 +700,7 @@ int fxs_mon_start(int port, const char *rec_path, int alaw)
 
 void fxs_mon_stop(void)
 {
-	g_running = 0;
+	__atomic_store_n(&g_running, 0, __ATOMIC_RELEASE);
 	if (g_srv_fd >= 0) {
 		shutdown(g_srv_fd, SHUT_RDWR);
 		close(g_srv_fd);
@@ -557,5 +709,33 @@ void fxs_mon_stop(void)
 	if (g_srv_started) {
 		pthread_join(g_srv_tid, NULL);
 		g_srv_started = 0;
+	}
+
+	/* Wake any blocked client sockets, then join all active/finished client threads */
+	pthread_mutex_lock(&g_cli_lock);
+	for (int i = 0; i < MON_MAX_CLIENTS; i++) {
+		if (g_clients[i].state == MON_SLOT_RUNNING && g_clients[i].fd >= 0)
+			shutdown(g_clients[i].fd, SHUT_RDWR);
+	}
+	pthread_mutex_unlock(&g_cli_lock);
+
+	for (int i = 0; i < MON_MAX_CLIENTS; i++) {
+		pthread_t tid;
+		int need_join = 0;
+
+		pthread_mutex_lock(&g_cli_lock);
+		if (g_clients[i].state != MON_SLOT_FREE) {
+			tid = g_clients[i].tid;
+			need_join = 1;
+		}
+		pthread_mutex_unlock(&g_cli_lock);
+
+		if (need_join) {
+			pthread_join(tid, NULL);
+			pthread_mutex_lock(&g_cli_lock);
+			g_clients[i].state = MON_SLOT_FREE;
+			g_clients[i].fd = -1;
+			pthread_mutex_unlock(&g_cli_lock);
+		}
 	}
 }

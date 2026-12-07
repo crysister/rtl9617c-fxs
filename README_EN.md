@@ -23,6 +23,9 @@
 - **🎙️ Real-World VoIP / SIP / POTS Ready**:
   - Exposes `/dev/fxs0` (8 kHz `S16_LE` full-duplex PCM + hook/ring/impedance `ioctl`), standard Linux **ALSA sound card (`hw:0,0`)**, `/sys/class/fxs/fxs0/` sysfs controls, and the `fxs0` hardware LED trigger.
   - Supports 600Ω wideband flat / CN complex impedance, 200 Hz HPF, CN/US/JP dial tones, ring test, Goertzel DTMF detection, and **100% bit-exact ZSI hardware loopback self-test** — ready for Asterisk / PJSIP / FreeSWITCH and analog handsets.
+- **📞 Lightweight Pure-C11 H.248 / MEGACO Carrier Voice Gateway (Optional `rtl9617c-fxs-h248`)**:
+  - Clean-room pure-C11 RFC 3525 Media Gateway (`fxs-h248d`, ~60 KB stripped, zero Python3 or heavy runtime dependencies) tailored for resource-constrained ONT flash/RAM and Chinese carrier IMS/SBC voice VLAN interoperability.
+  - Drives `/dev/fxs0` directly with in-process 8 kHz Goertzel DTMF detection, ITU-T G.711 PCMA/PCMU RTP bridging, strict MGC/RTP source address validation, transaction deduplication, primary/backup MGC failover, hotplug dynamic voice-VLAN IP tracking, and exclusive `/dev/fxs0` mutual exclusion with `fxs-v90d`.
 - **📞 Optional Retro 56k V.92/V.90 Dial-Up PPP Server + Live Browser Audio Monitor**:
   - Packaged separately as `rtl9617c-fxs-v90d` (**unselected by default in `menuconfig`**, `enabled='0'` in UCI by default) so the RJ11 port stays dedicated to real-world telephony unless opted in.
   - Powered by [libv90modem](https://github.com/georgica/libv90modem) v0.8.2 (**V.92 Quick Connect / V.90 / V.34 / V.32bis / V.22bis / V.21** + **V.42 LAPM / MNP / V.44 / V.42bis**), bridging retro modems (Conexant CX93010, USR, Win98/XP, Dreamcast) straight onto the LAN via `pppd` + `proxyarp`.
@@ -72,8 +75,10 @@ flowchart LR
     KMOD --> CHR["/dev/fxs0 + /sys/class/fxs/fxs0<br/>(8 kHz S16_LE PCM & ioctl)"]
     KMOD --> LED["LED_FXS<br/>(fxs0 Trigger)"]
     CHR --> TOOLS["rtl9617c-fxs-tools<br/>fxs-bridge CLI & rpcd/ubus"]
+    CHR -.->|"Optional Package<br/>Pure C11 Zero-Python"| H248["rtl9617c-fxs-h248<br/>fxs-h248d (RFC 3525 H.248)<br/>DTMF + G.711 RTP + Hotplug"]
     CHR -.->|"Optional Package<br/>Unselected by Default"| V90D["rtl9617c-fxs-v90d<br/>libv90modem + pppd proxyarp<br/>+ :8056 Web Audio Monitor"]
     TOOLS --> LUCI["luci-app-rtl9617c-fxs<br/>LuCI Dashboard & Oscilloscope"]
+    H248 -.-> LUCI
     V90D -.-> LUCI
 ```
 
@@ -83,9 +88,10 @@ flowchart LR
 
 | Package | Category | Default | Description |
 | :--- | :--- | :---: | :--- |
-| **`kmod-rtl9617c-fxs`** | `Kernel modules → Sound Support` | H10 on / H01 off | Native ARM64 `Le9641`/`Le9643` ZSI driver (`/dev/fxs0`, ALSA `hw:0,0`, sysfs, `fxs0` LED trigger) |
-| **`rtl9617c-fxs-tools`** | `Utilities` | H10 on / H01 off | `fxs-bridge` diagnostic CLI (DTMF, loopback, echo, raw PCM TCP) & `luci.rtl9617c-fxs` backend |
-| **`luci-app-rtl9617c-fxs`** | `LuCI → Applications` | H10 on / H01 off | Bilingual LuCI dashboard (auto-hides menu on non-FXS hardware) |
+| **`kmod-rtl9617c-fxs`** | `Kernel modules → Sound Support` | H10 / TYFZA1 on / H01 off | Native ARM64 `Le9641`/`Le9643` ZSI & `PEF31001` PCM driver (`/dev/fxs0`, ALSA `hw:0,0`, sysfs, `fxs0` LED trigger) |
+| **`rtl9617c-fxs-tools`** | `Utilities` | H10 / TYFZA1 on / H01 off | `fxs-bridge` diagnostic CLI (DTMF, loopback, echo, raw PCM TCP) & `luci.rtl9617c-fxs` backend |
+| **`luci-app-rtl9617c-fxs`** | `LuCI → Applications` | H10 / TYFZA1 on / H01 off | Bilingual LuCI dashboard (Hardware, H.248 Voice, and 56k Dial-Up tabs; auto-hides on non-FXS hardware) |
+| **`rtl9617c-fxs-h248`** | `Network` | **Optional (disabled by default)** | Lightweight pure-C11 H.248/MEGACO (RFC 3525) carrier voice gateway `fxs-h248d` (zero Python, hotplug IP tracking, primary/backup MGC failover) |
 | **`rtl9617c-fxs-v90d`** | `Network` | **Unselected** | Optional retro 56k V.92/V.90 dial-up PPP server + `:8056` live Web Audio dial-tone monitor |
 
 ---
@@ -104,7 +110,17 @@ src-git rtl9617c https://github.com/crysister/rtl9617c-packages.git
 ./scripts/feeds install -a -p rtl9617c
 ```
 
-Select `kmod-rtl9617c-fxs`, `rtl9617c-fxs-tools`, `luci-app-rtl9617c-fxs` in `make menuconfig` (plus `Network → rtl9617c-fxs-v90d` if you want the optional retro 56k server).
+Select `kmod-rtl9617c-fxs`, `rtl9617c-fxs-tools`, `luci-app-rtl9617c-fxs` in `make menuconfig` (plus `Network → rtl9617c-fxs-h248` for carrier H.248 voice VLANs, or `Network → rtl9617c-fxs-v90d` for the optional retro 56k server; both enforce exclusive access to `/dev/fxs0`).
+
+To enable H.248 / MEGACO voice after flashing:
+```sh
+uci set rtl9617c_h248.main.interface='voip'
+uci set rtl9617c_h248.main.mgc_ip='10.x.x.x'
+uci set rtl9617c_h248.main.term_id='USER0010100'
+uci set rtl9617c_h248.main.enabled='1'
+uci commit rtl9617c_h248
+/etc/init.d/rtl9617c-fxs-h248 restart
+```
 
 To enable retro 56k dial-up after flashing:
 ```sh
@@ -124,6 +140,6 @@ Plug your 56k modem into RJ11, dial any number (e.g. `1234`), and click **Start 
 
 ---
 
-## 📄 License
+## 📄 License & Acknowledgments
 
-Licensed under the **GNU General Public License v2.0 (GPL-2.0)** — matching Linux kernel, OpenWrt, and `libv90modem`. See [LICENSE](LICENSE).
+Licensed under the **GNU General Public License v2.0 (GPL-2.0)** — matching Linux kernel, OpenWrt, and `libv90modem`. See [LICENSE](LICENSE). `rtl9617c-fxs-h248` is a clean-room C11 RFC 3525 implementation informed by community carrier H.248/IMS interoperability captures.

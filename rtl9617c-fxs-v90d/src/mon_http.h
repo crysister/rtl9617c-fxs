@@ -21,8 +21,8 @@ struct fxs_mon_status {
 	int  call_id;
 };
 
-/* Start lightweight HTTP live audio monitor server on 0.0.0.0:port (0 disables) */
-int  fxs_mon_start(int port, const char *rec_path, int alaw);
+/* Start lightweight HTTP live audio monitor server (default bind 127.0.0.1, port 0 disables) */
+int  fxs_mon_start(int port, const char *bind_addr, const char *rec_path, int alaw);
 void fxs_mon_stop(void);
 
 /* Lock-free audio push from SCHED_FIFO DSP thread (never blocks) */

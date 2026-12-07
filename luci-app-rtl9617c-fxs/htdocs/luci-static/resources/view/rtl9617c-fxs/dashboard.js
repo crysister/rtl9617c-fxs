@@ -31,6 +31,13 @@ var callV90dControl = rpc.declare({
 	expect: {}
 });
 
+var callH248Control = rpc.declare({
+	object: 'luci.rtl9617c-fxs',
+	method: 'h248_control',
+	params: ['action'],
+	expect: {}
+});
+
 var callGetLog = rpc.declare({
 	object: 'luci.rtl9617c-fxs',
 	method: 'get_log',
@@ -45,13 +52,15 @@ return view.extend({
 	load: function() {
 		return Promise.all([
 			callStatus(),
-			uci.load('rtl9617c_fxs_v90d').catch(function() { return null; })
+			uci.load('rtl9617c_fxs_v90d').catch(function() { return null; }),
+			uci.load('rtl9617c_h248').catch(function() { return null; })
 		]);
 	},
 
 	render: function(data) {
 		var st = data[0] || {};
-		var activeTab = (st.v90d && st.v90d.installed && st.v90d.running) ? 'v90d' : 'hw';
+		var activeTab = (st.h248 && st.h248.installed && st.h248.running) ? 'h248'
+			: ((st.v90d && st.v90d.installed && st.v90d.running) ? 'v90d' : 'hw');
 
 		if (!document.getElementById('rtlfxs-css')) {
 			document.head.appendChild(E('link', {
@@ -75,7 +84,7 @@ return view.extend({
 		var badgeHw = E('span', { class: 'fx-pill' }, '-');
 		var badgeHook = E('span', { class: 'fx-pill' }, '-');
 		var badgePe = E('span', { class: 'fx-pill accent' }, _('PE0/PE1 100% Free'));
-		var headerSub = E('p', { class: 'fx-sub' }, _('Native ARM64 SLIC management (Le9641/Le9643 ZSI & PEF31001 PCM) with optional retro 56k V.92/V.90 dial-up PPP server'));
+		var headerSub = E('p', { class: 'fx-sub' }, _('Native ARM64 SLIC management (Le9641/Le9643 ZSI & PEF31001 PCM) for analog handsets and VoIP telephony'));
 		var hwDesc = E('p', { class: 'fx-desc' }, _('Native ARM64 SLIC driver (Microsemi Le9641/Le9643 ZSI or MaxLinear PEF31001 PCM). Exposes /dev/fxs0 (8 kHz S16_LE PCM + ioctl) and ALSA hw:0,0 for real-world VoIP/SIP (Asterisk, PJSIP, FreeSWITCH) or analog handsets without using MIPS PE0/PE1.'));
 		var diagDesc = E('p', { class: 'fx-desc' }, _('Test physical RJ11 ringing, audio tones, and bit-exact hardware PCM loopback.'));
 		var btnLoopback = E('button', {
@@ -100,8 +109,12 @@ return view.extend({
 		var kpiFramesSub = E('div', { class: 'd' }, '-');
 		var kpiAlsa = E('div', { class: 'v' }, '-');
 		var kpiAlsaSub = E('div', { class: 'd' }, '-');
+		var kpiH248 = E('div', { class: 'v' }, '-');
+		var kpiH248Sub = E('div', { class: 'd' }, '-');
 		var kpiModem = E('div', { class: 'v' }, '-');
 		var kpiModemSub = E('div', { class: 'd' }, '-');
+		var kpiCardH248 = E('div', { class: 'fx-kpi fx-hidden' }, [E('div', { class: 'k' }, _('H.248 Voice')), kpiH248, kpiH248Sub]);
+		var kpiCardV90 = E('div', { class: 'fx-kpi fx-hidden' }, [E('div', { class: 'k' }, _('56k Dial-Up')), kpiModem, kpiModemSub]);
 
 		/* Hardware control inputs */
 		var selHwAc = E('select', {}, [
@@ -134,6 +147,64 @@ return view.extend({
 			E('option', { value: '1khz' }, _('1000 Hz Calibration Tone'))
 		]);
 		var diagOut = E('pre', { class: 'fx-log fx-hidden' }, '');
+
+		/* H.248 / MEGACO form controls */
+		var h248Cfg = (st.h248 && st.h248.config) ? st.h248.config : {};
+		var chkH248En = E('input', { type: 'checkbox', checked: h248Cfg.enabled === '1' ? 'checked' : null });
+		var chkH248Ts = E('input', { type: 'checkbox', checked: h248Cfg.use_timestamp !== '0' ? 'checked' : null });
+		var chkH248Sym = E('input', { type: 'checkbox', checked: h248Cfg.symmetric_rtp === '1' ? 'checked' : null });
+		var chkH248Ho = E('input', { type: 'checkbox', checked: h248Cfg.allow_handoff === '1' ? 'checked' : null });
+		var chkH248Verb = E('input', { type: 'checkbox', checked: h248Cfg.verbose === '1' ? 'checked' : null });
+		var inpH248Iface = E('input', { type: 'text', placeholder: 'voip', value: h248Cfg.interface || 'voip' });
+		var inpH248LocalIp = E('input', { type: 'text', placeholder: _('Auto from voice interface'), value: h248Cfg.local_ip || '' });
+		var inpH248LocalPort = E('input', { type: 'number', min: '1', max: '65535', value: h248Cfg.local_port || '2944' });
+		var inpH248MgcIp = E('input', { type: 'text', placeholder: '10.x.x.x', value: h248Cfg.mgc_ip || '' });
+		var inpH248MgcPort = E('input', { type: 'number', min: '1', max: '65535', value: h248Cfg.mgc_port || '2944' });
+		var inpH248BakIp = E('input', { type: 'text', placeholder: _('Optional backup MGC IP'), value: h248Cfg.backup_mgc_ip || '' });
+		var inpH248BakPort = E('input', { type: 'number', min: '1', max: '65535', value: h248Cfg.backup_mgc_port || '2944' });
+		var selH248MidFmt = E('select', {}, [
+			E('option', { value: 'angle' }, _('<ip>:port (Carrier Default)')),
+			E('option', { value: 'bracket' }, _('[ip]:port (RFC 3525 Standard)'))
+		]);
+		var inpH248Mid = E('input', { type: 'text', placeholder: _('Leave blank to auto-generate'), value: h248Cfg.mid || '' });
+		var inpH248Term = E('input', { type: 'text', value: h248Cfg.term_id || 'USER0010100' });
+		var inpH248RtpPfx = E('input', { type: 'text', value: h248Cfg.rtp_prefix || 'RTP/' });
+		var inpH248RtpPort = E('input', { type: 'number', min: '1024', max: '65535', value: h248Cfg.rtp_port || '9000' });
+		var selH248Codec = E('select', {}, [
+			E('option', { value: 'pcma' }, _('G.711 A-law (PCMA / PT=8, CN Default)')),
+			E('option', { value: 'pcmu' }, _('G.711 μ-law (PCMU / PT=0)'))
+		]);
+		var selH248Ac = E('select', {}, [
+			E('option', { value: 'cn' }, _('China PSTN (Recommended)')),
+			E('option', { value: '600r' }, _('600Ω Flat')),
+			E('option', { value: 'raw' }, _('Bypass'))
+		]);
+		var selH248Dial = E('select', {}, [
+			E('option', { value: 'dial' }, _('China PSTN (450 Hz)')),
+			E('option', { value: 'us_dial' }, _('North America (350+440 Hz)')),
+			E('option', { value: 'jp_dial' }, _('Japan NTT (400 Hz)')),
+			E('option', { value: 'off' }, _('No Dial Tone'))
+		]);
+		var selH248Ver = E('select', {}, [
+			E('option', { value: '2' }, _('H.248 v2 (Recommended)')),
+			E('option', { value: '1' }, _('H.248 v1')),
+			E('option', { value: '3' }, _('H.248 v3'))
+		]);
+		var inpH248DigTo = E('input', { type: 'number', min: '1', max: '15', value: h248Cfg.digit_timeout || '4' });
+		var inpH248MaxDig = E('input', { type: 'number', min: '1', max: '32', value: h248Cfg.max_digits || '11' });
+		var inpH248Ka = E('input', { type: 'number', min: '30', max: '3600', value: h248Cfg.keepalive || '180' });
+
+		selH248MidFmt.value = h248Cfg.mid_format || 'angle';
+		selH248Codec.value = h248Cfg.codec || 'pcma';
+		selH248Ac.value = h248Cfg.ac_profile || 'cn';
+		selH248Dial.value = h248Cfg.dial_tone || 'dial';
+		selH248Ver.value = h248Cfg.proto_ver || '2';
+
+		var h248RegPill = E('span', { class: 'fx-pill' }, '-');
+		var h248CallPill = E('span', { class: 'fx-pill' }, '-');
+		var h248LiveText = E('div', { class: 'fx-desc' }, '-');
+		var h248StatsText = E('div', { class: 'fx-desc', style: 'font-family:var(--fx-mono);font-size:12px' }, '-');
+		var h248LogPre = E('pre', { class: 'fx-log' }, _('Click Refresh to load H.248 voice logs...'));
 
 		/* V90D form controls */
 		var v90Cfg = (st.v90d && st.v90d.config) ? st.v90d.config : {};
@@ -177,7 +248,7 @@ return view.extend({
 		var v90LiveText = E('div', { class: 'fx-desc' }, '-');
 		var scopeCanvas = E('canvas', { class: 'fx-scope', width: '640', height: '100' });
 		var btnAudioToggle = E('button', { type: 'button', class: 'fx-btn good' }, '🔊 ' + _('Start Live Audio Monitor'));
-		var selAudioMode = E('select', { style: 'padding:7px 10px;border-radius:6px;border:1px solid var(--fx-border-2);background:var(--fx-inset);color:var(--fx-text);font-size:13px' }, [
+		var selAudioMode = E('select', {}, [
 			E('option', { value: 'm1' }, _('ATM1 (Auto-Mute After Connect)')),
 			E('option', { value: 'm2' }, _('ATM2 (Always On)'))
 		]);
@@ -316,21 +387,32 @@ return view.extend({
 			recPlayer.play().catch(function() {});
 		});
 
-		/* Tab buttons & panels */
+		/* Tab buttons & panels (optional tabs hidden unless installed) */
+		var hasH248 = !!(st.h248 && st.h248.installed);
+		var hasV90 = !!(st.v90d && st.v90d.installed);
 		var tabBtnHw = E('button', { type: 'button', class: 'fx-tab' }, _('FXS Hardware & Telephony'));
-		var tabBtnV90 = E('button', { type: 'button', class: 'fx-tab' }, _('Retro 56k Dial-Up (Optional)'));
+		var tabBtnH248 = E('button', { type: 'button', class: 'fx-tab fx-hidden' }, _('H.248 / MEGACO Voice'));
+		var tabBtnV90 = E('button', { type: 'button', class: 'fx-tab fx-hidden' }, _('Retro 56k Dial-Up (Optional)'));
+		var tabBar = E('div', { class: 'fx-tabs fx-hidden' }, [tabBtnHw, tabBtnH248, tabBtnV90]);
 		var panelHw = E('div', {});
-		var panelV90 = E('div', {});
+		var panelH248 = E('div', { class: 'fx-hidden' });
+		var panelV90 = E('div', { class: 'fx-hidden' });
 
 		function setTab(name) {
+			if (name === 'h248' && !hasH248) name = 'hw';
+			if (name === 'v90d' && !hasV90) name = 'hw';
 			activeTab = name;
+			tabBar.className = (hasH248 || hasV90) ? 'fx-tabs' : 'fx-tabs fx-hidden';
 			tabBtnHw.className = 'fx-tab' + (name === 'hw' ? ' active' : '');
-			tabBtnV90.className = 'fx-tab' + (name === 'v90d' ? ' active' : '');
+			tabBtnH248.className = 'fx-tab' + (name === 'h248' ? ' active' : '') + (hasH248 ? '' : ' fx-hidden');
+			tabBtnV90.className = 'fx-tab' + (name === 'v90d' ? ' active' : '') + (hasV90 ? '' : ' fx-hidden');
 			panelHw.className = (name === 'hw') ? '' : 'fx-hidden';
-			panelV90.className = (name === 'v90d') ? '' : 'fx-hidden';
+			panelH248.className = (hasH248 && name === 'h248') ? '' : 'fx-hidden';
+			panelV90.className = (hasV90 && name === 'v90d') ? '' : 'fx-hidden';
 		}
 		tabBtnHw.addEventListener('click', function() { setTab('hw'); });
-		tabBtnV90.addEventListener('click', function() { setTab('v90d'); });
+		tabBtnH248.addEventListener('click', function() { if (hasH248) setTab('h248'); });
+		tabBtnV90.addEventListener('click', function() { if (hasV90) setTab('v90d'); });
 
 		/* Populate Hardware panel */
 		panelHw.appendChild(E('div', { class: 'fx-card' }, [
@@ -395,12 +477,144 @@ return view.extend({
 			diagOut
 		]));
 
-		/* Populate V90D panel */
+		/* Populate H.248 panel (shown only when rtl9617c-fxs-h248 is installed) */
+		var h248InstalledWrap = E('div', {});
+
+		h248InstalledWrap.appendChild(E('div', { class: 'fx-card' }, [
+			E('h3', {}, [
+				E('span', {}, _('H.248 / MEGACO Live Registration & Call Status')),
+				E('span', { class: 'fx-badges' }, [h248RegPill, h248CallPill])
+			]),
+			h248LiveText,
+			h248StatsText
+		]));
+
+		h248InstalledWrap.appendChild(E('div', { class: 'fx-card' }, [
+			E('h3', {}, _('H.248 / MEGACO Voice Gateway Configuration')),
+			E('p', { class: 'fx-desc' }, _('Lightweight pure-C11 RFC 3525 Media Gateway (fxs-h248d) directly driving /dev/fxs0 with Goertzel DTMF detection, G.711 PCMA/PCMU RTP bridging, backup MGC failover, and automatic voice VLAN IP tracking. Mutually exclusive with 56k dial-up (fxs-v90d).')),
+			E('div', { class: 'fx-form-grid' }, [
+				E('label', { class: 'fx-check' }, [chkH248En, _('Enable H.248 / MEGACO Voice')]),
+				E('label', { class: 'fx-check' }, [chkH248Ts, _('Include 17-char Timestamp Prefix')]),
+				E('label', { class: 'fx-check' }, [chkH248Sym, _('Symmetric RTP (NAT Port Learning)')]),
+				E('label', { class: 'fx-check' }, [chkH248Ho, _('Allow MGC HandOff Redirect')]),
+				E('label', { class: 'fx-check' }, [chkH248Verb, _('Verbose Signaling Logs')]),
+				E('div', { class: 'fx-field' }, [E('label', {}, _('Voice Network Interface')), inpH248Iface]),
+				E('div', { class: 'fx-field' }, [E('label', {}, _('Static Local IP (Optional)')), inpH248LocalIp]),
+				E('div', { class: 'fx-field' }, [E('label', {}, _('Local H.248 UDP Port')), inpH248LocalPort]),
+				E('div', { class: 'fx-field' }, [E('label', {}, _('Primary MGC / SBC IP')), inpH248MgcIp]),
+				E('div', { class: 'fx-field' }, [E('label', {}, _('Primary MGC Port')), inpH248MgcPort]),
+				E('div', { class: 'fx-field' }, [E('label', {}, _('Backup MGC IP (Optional)')), inpH248BakIp]),
+				E('div', { class: 'fx-field' }, [E('label', {}, _('Backup MGC Port')), inpH248BakPort]),
+				E('div', { class: 'fx-field' }, [E('label', {}, _('MID Format')), selH248MidFmt]),
+				E('div', { class: 'fx-field' }, [E('label', {}, _('Custom MID (Optional)')), inpH248Mid]),
+				E('div', { class: 'fx-field' }, [E('label', {}, _('Physical Termination ID')), inpH248Term]),
+				E('div', { class: 'fx-field' }, [E('label', {}, _('Ephemeral RTP Prefix')), inpH248RtpPfx]),
+				E('div', { class: 'fx-field' }, [E('label', {}, _('Local RTP UDP Port')), inpH248RtpPort]),
+				E('div', { class: 'fx-field' }, [E('label', {}, _('G.711 Voice Codec')), selH248Codec]),
+				E('div', { class: 'fx-field' }, [E('label', {}, _('AC Impedance Profile')), selH248Ac]),
+				E('div', { class: 'fx-field' }, [E('label', {}, _('Dial Tone Region')), selH248Dial]),
+				E('div', { class: 'fx-field' }, [E('label', {}, _('H.248 Protocol Version')), selH248Ver]),
+				E('div', { class: 'fx-field' }, [E('label', {}, _('Inter-Digit Timeout (s)')), inpH248DigTo]),
+				E('div', { class: 'fx-field' }, [E('label', {}, _('Max Dial Digits')), inpH248MaxDig]),
+				E('div', { class: 'fx-field' }, [E('label', {}, _('Keepalive Interval (s)')), inpH248Ka])
+			]),
+			E('div', { class: 'fx-actions' }, [
+				E('button', {
+					type: 'button',
+					class: 'fx-btn primary',
+					click: function() {
+						var mgc = (inpH248MgcIp.value || '').trim();
+						if (chkH248En.checked && !/^\d{1,3}(\.\d{1,3}){3}$/.test(mgc)) {
+							ui.addNotification(null, E('p', _('Please enter a valid Primary MGC / SBC IPv4 address before enabling H.248.')), 'error');
+							return;
+						}
+						var s = 'main';
+						if (!uci.get('rtl9617c_h248', s))
+							uci.add('rtl9617c_h248', 'h248', s);
+						uci.set('rtl9617c_h248', s, 'enabled', chkH248En.checked ? '1' : '0');
+						uci.set('rtl9617c_h248', s, 'interface', (inpH248Iface.value || 'voip').trim());
+						uci.set('rtl9617c_h248', s, 'local_ip', (inpH248LocalIp.value || '').trim());
+						uci.set('rtl9617c_h248', s, 'local_port', inpH248LocalPort.value || '2944');
+						uci.set('rtl9617c_h248', s, 'mgc_ip', mgc);
+						uci.set('rtl9617c_h248', s, 'mgc_port', inpH248MgcPort.value || '2944');
+						uci.set('rtl9617c_h248', s, 'backup_mgc_ip', (inpH248BakIp.value || '').trim());
+						uci.set('rtl9617c_h248', s, 'backup_mgc_port', inpH248BakPort.value || '2944');
+						uci.set('rtl9617c_h248', s, 'mid_format', selH248MidFmt.value);
+						uci.set('rtl9617c_h248', s, 'mid', (inpH248Mid.value || '').trim());
+						uci.set('rtl9617c_h248', s, 'term_id', (inpH248Term.value || 'USER0010100').trim());
+						uci.set('rtl9617c_h248', s, 'rtp_prefix', (inpH248RtpPfx.value || 'RTP/').trim());
+						uci.set('rtl9617c_h248', s, 'rtp_port', inpH248RtpPort.value || '9000');
+						uci.set('rtl9617c_h248', s, 'codec', selH248Codec.value);
+						uci.set('rtl9617c_h248', s, 'ac_profile', selH248Ac.value);
+						uci.set('rtl9617c_h248', s, 'dial_tone', selH248Dial.value);
+						uci.set('rtl9617c_h248', s, 'proto_ver', selH248Ver.value);
+						uci.set('rtl9617c_h248', s, 'digit_timeout', inpH248DigTo.value || '4');
+						uci.set('rtl9617c_h248', s, 'max_digits', inpH248MaxDig.value || '11');
+						uci.set('rtl9617c_h248', s, 'keepalive', inpH248Ka.value || '180');
+						uci.set('rtl9617c_h248', s, 'use_timestamp', chkH248Ts.checked ? '1' : '0');
+						uci.set('rtl9617c_h248', s, 'symmetric_rtp', chkH248Sym.checked ? '1' : '0');
+						uci.set('rtl9617c_h248', s, 'allow_handoff', chkH248Ho.checked ? '1' : '0');
+						uci.set('rtl9617c_h248', s, 'verbose', chkH248Verb.checked ? '1' : '0');
+
+						uci.save().then(function() {
+							return uci.apply();
+						}).then(function() {
+							return callH248Control(chkH248En.checked ? 'restart' : 'stop');
+						}).then(function(res) {
+							if (res && res.error) {
+								ui.addNotification(null, E('p', String(res.error)), 'error');
+							} else {
+								ui.addNotification(null, E('p', chkH248En.checked ? _('H.248 voice settings saved and service restarted.') : _('H.248 voice service stopped; FXS port released.')), 'info');
+							}
+							return callStatus().then(updateUI);
+						}).catch(function(err) {
+							ui.addNotification(null, E('p', _('Save failed: ') + String(err)), 'error');
+						});
+					}
+				}, _('Save & Apply')),
+				E('button', {
+					type: 'button',
+					class: 'fx-btn',
+					click: function() {
+						callH248Control('restart').then(function(res) {
+							if (res && res.error)
+								ui.addNotification(null, E('p', String(res.error)), 'error');
+							return callStatus().then(updateUI);
+						});
+					}
+				}, _('Restart Service')),
+				E('button', {
+					type: 'button',
+					class: 'fx-btn danger',
+					click: function() {
+						callH248Control('stop').then(function() {
+							return callStatus().then(updateUI);
+						});
+					}
+				}, _('Stop Service'))
+			])
+		]));
+
+		h248InstalledWrap.appendChild(E('div', { class: 'fx-card' }, [
+			E('h3', {}, [
+				E('span', {}, _('H.248 / MEGACO Signaling & RTP Logs')),
+				E('button', {
+					type: 'button',
+					class: 'fx-btn',
+					click: function() {
+						callGetLog().then(function(l) {
+							h248LogPre.textContent = (l && l.h248_log) ? l.h248_log : '(empty)';
+						});
+					}
+				}, '🔄 ' + _('Refresh Logs'))
+			]),
+			h248LogPre
+		]));
+
+		panelH248.appendChild(h248InstalledWrap);
+
+		/* Populate V90D panel (shown only when rtl9617c-fxs-v90d is installed) */
 		var v90InstalledWrap = E('div', {});
-		var v90NotInstalled = E('div', { class: 'fx-card' }, [
-			E('h3', {}, _('Optional 56k Dial-Up Module Not Installed')),
-			E('div', { class: 'fx-note' }, _('The retro 56k V.92/V.90/V.34 dial-up PPP server (rtl9617c-fxs-v90d) is intentionally unselected by default so the telephone port stays dedicated to real-world VoIP/telephony. To enable retro dial-up access for 56k modems, select package "rtl9617c-fxs-v90d" when compiling or install it via opkg/apk.'))
-		]);
 
 		v90InstalledWrap.appendChild(E('div', { class: 'fx-card' }, [
 			E('h3', {}, [
@@ -464,8 +678,12 @@ return view.extend({
 							return uci.apply();
 						}).then(function() {
 							return callV90dControl(chkV90En.checked ? 'restart' : 'stop');
-						}).then(function() {
-							ui.addNotification(null, E('p', chkV90En.checked ? _('56k dial-up settings saved and service restarted.') : _('56k dial-up service stopped; FXS port released for telephony.')), 'info');
+						}).then(function(res) {
+							if (res && res.error) {
+								ui.addNotification(null, E('p', String(res.error)), 'error');
+							} else {
+								ui.addNotification(null, E('p', chkV90En.checked ? _('56k dial-up settings saved and service restarted.') : _('56k dial-up service stopped; FXS port released for telephony.')), 'info');
+							}
 							return callStatus().then(updateUI);
 						}).catch(function(err) {
 							ui.addNotification(null, E('p', _('Save failed: ') + String(err)), 'error');
@@ -513,7 +731,6 @@ return view.extend({
 			logPre
 		]));
 
-		panelV90.appendChild(v90NotInstalled);
 		panelV90.appendChild(v90InstalledWrap);
 
 		var hwSynced = false;
@@ -544,12 +761,12 @@ return view.extend({
 					var pcnNum = parseInt(s.pcn || '0', 16) || 0;
 					var fwStr = ((pcnNum >> 4) & 0x0f) + '.' + (pcnNum & 0x0f);
 					kpiChipSub.textContent = 'rev=' + s.rcn + ' FW=' + fwStr + ' (' + s.channels + 'ch PCM)';
-					headerSub.textContent = _('Native ARM64 PCM SLIC management (MaxLinear/Infineon PEF31001 DuSLIC-XS, blob-free Mask ROM) with optional retro 56k V.92/V.90 dial-up PPP server');
+					headerSub.textContent = _('Native ARM64 PCM SLIC management (MaxLinear/Infineon PEF31001 DuSLIC-XS, blob-free Mask ROM)');
 					hwDesc.textContent = _('Native ARM64 PCM driver for MaxLinear/Infineon PEF31001 (built-in Mask ROM + open-source IB12/600Ω tables). Exposes /dev/fxs0 (8 kHz S16_LE PCM + ioctl) and ALSA hw:0,0 for VoIP/SIP, analog handsets, or 56k modems without using MIPS PE0/PE1.');
 					btnLoopback.textContent = '⚡ ' + _('PCM Loopback Self-Test');
 				} else {
 					kpiChipSub.textContent = 'RCN=' + s.rcn + ' PCN=' + s.pcn + ' (' + s.channels + 'ch ZSI)';
-					headerSub.textContent = _('Native ARM64 ZSI SLIC management (Le9641/Le9643) with optional retro 56k V.92/V.90 dial-up PPP server');
+					headerSub.textContent = _('Native ARM64 ZSI SLIC management (Microsemi Le9641/Le9643)');
 					hwDesc.textContent = _('Native ARM64 ZSI driver for Microsemi Le9641/Le9643. Exposes /dev/fxs0 (8 kHz S16_LE PCM + ioctl) and ALSA hw:0,0 for real-world VoIP/SIP (Asterisk, PJSIP, FreeSWITCH) or analog handsets without using MIPS PE0/PE1.');
 					btnLoopback.textContent = '⚡ ' + _('ZSI Loopback Self-Test');
 				}
@@ -569,40 +786,81 @@ return view.extend({
 				}
 			}
 
+			var h = s.h248 || {};
 			var v = s.v90d || {};
-			v90NotInstalled.className = v.installed ? 'fx-card fx-hidden' : 'fx-card';
-			v90InstalledWrap.className = v.installed ? '' : 'fx-hidden';
+			hasH248 = !!h.installed;
+			hasV90 = !!v.installed;
+			kpiCardH248.className = hasH248 ? 'fx-kpi' : 'fx-kpi fx-hidden';
+			kpiCardV90.className = hasV90 ? 'fx-kpi' : 'fx-kpi fx-hidden';
+			setTab(activeTab);
 
-			if (!v.installed) {
-				kpiModem.textContent = _('Not Installed');
-				kpiModemSub.textContent = _('Optional package');
-			} else if (!v.running) {
-				kpiModem.textContent = _('Stopped');
-				kpiModemSub.textContent = _('Port free for VoIP/handset');
-				v90StatusPill.className = 'fx-pill';
-				v90StatusPill.textContent = _('STOPPED');
-				v90LiveText.textContent = _('Service is stopped. Enable it below to answer incoming 56k dial-up calls.');
-			} else {
-				var lv = v.live || {};
-				var ppp = v.ppp || {};
-				var port = (v.config && v.config.http_port) ? v.config.http_port : '8056';
-				linkStandalone.href = 'http://' + window.location.hostname + ':' + port + '/';
-
-				if (lv.state === 'connected') {
-					kpiModem.textContent = (lv.tx_bps || 0) + '/' + (lv.rx_bps || 0);
-					kpiModemSub.textContent = (lv.modulation || 'V.90') + ' SNR ' + ((lv.snr_db10 >= 0) ? (lv.snr_db10 / 10).toFixed(1) + 'dB' : '-');
-					v90StatusPill.className = 'fx-pill ok';
-					v90StatusPill.textContent = 'CONNECTED ' + (lv.modulation || '') + ' ' + lv.tx_bps + '/' + lv.rx_bps;
-					v90LiveText.textContent = _('Dialed: ') + (lv.dialed || '-') +
-						' | ' + _('EC: ') + (lv.ec || '-') +
-						' | ' + _('SNR: ') + ((lv.snr_db10 >= 0) ? (lv.snr_db10 / 10).toFixed(1) + ' dB' : '-') +
-						(ppp.up ? (' | PPP: ' + ppp.iface + ' (' + ppp.peer_ip + ')') : '');
+			if (hasH248) {
+				if (!h.running) {
+					kpiH248.textContent = _('Stopped');
+					kpiH248Sub.textContent = (h.config && h.config.mgc_ip) ? ('MGC ' + h.config.mgc_ip) : _('Unconfigured');
+					h248RegPill.className = 'fx-pill';
+					h248RegPill.textContent = _('STOPPED');
+					h248CallPill.className = 'fx-pill';
+					h248CallPill.textContent = _('IDLE');
+					h248LiveText.textContent = _('H.248 voice gateway is stopped. Configure your voice VLAN interface and carrier MGC IP below, then enable the service.');
+					h248StatsText.textContent = '-';
 				} else {
-					kpiModem.textContent = (lv.state || 'standby').toUpperCase();
-					kpiModemSub.textContent = _('Listening on /dev/fxs0');
-					v90StatusPill.className = (lv.state && lv.state !== 'standby') ? 'fx-pill accent' : 'fx-pill ok';
-					v90StatusPill.textContent = _('RUNNING') + ' (' + String(lv.state || 'standby').toUpperCase() + ')';
-					v90LiveText.textContent = _('Waiting for modem off-hook on RJ11 port. Built-in Web Audio monitor listening on port ') + port + '.';
+					var hl = h.live || {};
+					var regOk = !!hl.registered;
+					var cstate = String(hl.call_state || 'idle').toUpperCase();
+
+					kpiH248.textContent = regOk ? ((cstate !== 'IDLE') ? cstate : _('REGISTERED')) : _('REGISTERING');
+					kpiH248Sub.textContent = (hl.active_mgc_ip ? (hl.active_mgc_ip + ':' + (hl.active_mgc_port || 2944)) : '-') + (hl.using_backup ? ' (BK)' : '');
+
+					h248RegPill.className = regOk ? 'fx-pill ok' : 'fx-pill warn';
+					h248RegPill.textContent = regOk ? (_('REGISTERED') + ' v' + (hl.protocol_ver || 2)) : _('REGISTERING');
+					h248CallPill.className = (cstate === 'ACTIVE') ? 'fx-pill ok' : ((cstate === 'RINGING' || cstate === 'DIALING') ? 'fx-pill accent' : 'fx-pill');
+					h248CallPill.textContent = cstate;
+
+					h248LiveText.textContent = _('MGC: ') + (hl.active_mgc_ip || '-') + ':' + (hl.active_mgc_port || 2944) +
+						' | ' + _('Local: ') + (hl.mid || '-') +
+						' | ' + _('Term: ') + (hl.term_id || '-') +
+						(hl.peer_ip ? (' | RTP: ' + hl.peer_ip + ':' + hl.peer_port + ' (' + (hl.codec || 'PCMA') + ')') : '') +
+						(hl.caller_id ? (' | ' + _('Caller ID: ') + hl.caller_id) : '') +
+						(hl.last_dialed ? (' | ' + _('Last Dialed: ') + hl.last_dialed) : '');
+					h248StatsText.textContent = 'MGC tx=' + (hl.mgc_tx || 0) + ' rx=' + (hl.mgc_rx || 0) +
+						' bad_src=' + (hl.mgc_bad_src || 0) +
+						' | RTP tx=' + (hl.rtp_tx || 0) + ' rx=' + (hl.rtp_rx || 0) +
+						' drops=' + (hl.rtp_drops || 0) + ' bad_src=' + (hl.rtp_bad_src || 0) +
+						' | calls=' + (hl.calls_total || 0) +
+						(hl.last_error ? (' | ER=' + hl.last_error) : '');
+				}
+			}
+
+			if (hasV90) {
+				if (!v.running) {
+					kpiModem.textContent = _('Stopped');
+					kpiModemSub.textContent = _('Port free for VoIP/handset');
+					v90StatusPill.className = 'fx-pill';
+					v90StatusPill.textContent = _('STOPPED');
+					v90LiveText.textContent = _('Service is stopped. Enable it below to answer incoming 56k dial-up calls.');
+				} else {
+					var lv = v.live || {};
+					var ppp = v.ppp || {};
+					var port = (v.config && v.config.http_port) ? v.config.http_port : '8056';
+					linkStandalone.href = 'http://' + window.location.hostname + ':' + port + '/';
+
+					if (lv.state === 'connected') {
+						kpiModem.textContent = (lv.tx_bps || 0) + '/' + (lv.rx_bps || 0);
+						kpiModemSub.textContent = (lv.modulation || 'V.90') + ' SNR ' + ((lv.snr_db10 >= 0) ? (lv.snr_db10 / 10).toFixed(1) + 'dB' : '-');
+						v90StatusPill.className = 'fx-pill ok';
+						v90StatusPill.textContent = 'CONNECTED ' + (lv.modulation || '') + ' ' + lv.tx_bps + '/' + lv.rx_bps;
+						v90LiveText.textContent = _('Dialed: ') + (lv.dialed || '-') +
+							' | ' + _('EC: ') + (lv.ec || '-') +
+							' | ' + _('SNR: ') + ((lv.snr_db10 >= 0) ? (lv.snr_db10 / 10).toFixed(1) + ' dB' : '-') +
+							(ppp.up ? (' | PPP: ' + ppp.iface + ' (' + ppp.peer_ip + ')') : '');
+					} else {
+						kpiModem.textContent = (lv.state || 'standby').toUpperCase();
+						kpiModemSub.textContent = _('Listening on /dev/fxs0');
+						v90StatusPill.className = (lv.state && lv.state !== 'standby') ? 'fx-pill accent' : 'fx-pill ok';
+						v90StatusPill.textContent = _('RUNNING') + ' (' + String(lv.state || 'standby').toUpperCase() + ')';
+						v90LiveText.textContent = _('Waiting for modem off-hook on RJ11 port. Built-in Web Audio monitor listening on port ') + port + '.';
+					}
 				}
 			}
 		}
@@ -630,10 +888,12 @@ return view.extend({
 				E('div', { class: 'fx-kpi' }, [E('div', { class: 'k' }, _('Line State')), kpiState, kpiStateSub]),
 				E('div', { class: 'fx-kpi' }, [E('div', { class: 'k' }, _('PCM Frames')), kpiFrames, kpiFramesSub]),
 				E('div', { class: 'fx-kpi' }, [E('div', { class: 'k' }, _('Audio Interface')), kpiAlsa, kpiAlsaSub]),
-				E('div', { class: 'fx-kpi' }, [E('div', { class: 'k' }, _('56k Dial-Up')), kpiModem, kpiModemSub])
+				kpiCardH248,
+				kpiCardV90
 			]),
-			E('div', { class: 'fx-tabs' }, [tabBtnHw, tabBtnV90]),
+			tabBar,
 			panelHw,
+			panelH248,
 			panelV90
 		]);
 	}

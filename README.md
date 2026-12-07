@@ -23,6 +23,9 @@
 - **🎙️ 面向现实 VoIP / SIP / 座机业务的标准接口**：
   - 同时导出 `/dev/fxs0`（8 kHz `S16_LE` 全双工 PCM + 摘挂机/振铃/阻抗 `ioctl`）、标准 Linux **ALSA 声卡（`hw:0,0`）**、`/sys/class/fxs/fxs0/` sysfs 控制接口以及 `fxs0` 电话灯触发器。
   - 开箱支持 600Ω 宽带平坦 / 国标复阻抗、200 Hz 高通滤波、国标/美标/日标拨号音、振铃测试、Goertzel DTMF 实时解码与 **100% 比特精确 ZSI 硬件环回自检**，方便对接 Asterisk / PJSIP / FreeSWITCH 等现代 VoIP 业务。
+- **📞 轻量级纯 C11 H.248 / MEGACO 运营商语音网关（可选独立包 `rtl9617c-fxs-h248`）**：
+  - 针对光猫有限的 Flash/RAM 资源，采用零 Python3、零重型运行时的纯 C11 洁净室实现（`fxs-h248d`，剥离后仅 ~60 KB，仅依赖 `kmod-rtl9617c-fxs` 与标准 C 库），遵循 RFC 3525 并适配国内三大运营商 IMS/SBC 固话语音 VLAN 互通特性。
+  - 直接操作 `/dev/fxs0`，内置 8 kHz Goertzel DTMF 识别（首键即停拨号音）、ITU-T G.711 PCMA/PCMU RTP 双向桥接、严格 MGC/RTP 源地址校验、事务重传去重、主备 MGC 自动故障切换、热插拔语音接口动态 IP 跟踪，以及与 `fxs-v90d` 之间的独占互锁保护。
 - **📞 复古彩蛋（可选独立包）：内置 56k V.92/V.90 拨号入网服务器 + 网页实时听拨号音**：
   - `rtl9617c-fxs-v90d` 默认在 `menuconfig` **不勾选**、UCI 默认关闭，完全不影响现实电话业务；喜欢折腾复古硬件的玩家勾选即可把光猫变成一台真正的 **56k 拨号接入服务器（RAS）**。
   - 基于 [libv90modem](https://github.com/georgica/libv90modem) v0.8.2，支持 **V.92 Quick Connect / V.90 / V.34 / V.32bis / V.22bis / V.21** 与 **V.42 LAPM / MNP / V.44 / V.42bis**，经由 `pppd` + `proxyarp` 让老式 56k USB 猫、Win98/XP 复古机、世嘉 Dreamcast 等插上 RJ11 拨任意号码直通现代局域网与互联网。
@@ -72,8 +75,10 @@ flowchart LR
     KMOD --> CHR["/dev/fxs0 + /sys/class/fxs/fxs0<br/>(8 kHz S16_LE PCM & ioctl)"]
     KMOD --> LED["LED_FXS<br/>(fxs0 硬件触发器)"]
     CHR --> TOOLS["rtl9617c-fxs-tools<br/>fxs-bridge CLI & rpcd/ubus"]
+    CHR -.->|"可选独立包<br/>纯 C11 零 Python"| H248["rtl9617c-fxs-h248<br/>fxs-h248d (RFC 3525 H.248)<br/>DTMF + G.711 RTP + 热插拔"]
     CHR -.->|"可选独立包<br/>默认不启用"| V90D["rtl9617c-fxs-v90d<br/>libv90modem + pppd proxyarp<br/>+ :8056 Web Audio 监听台"]
     TOOLS --> LUCI["luci-app-rtl9617c-fxs<br/>LuCI 统一管理与示波器界面"]
+    H248 -.-> LUCI
     V90D -.-> LUCI
 ```
 
@@ -85,9 +90,10 @@ flowchart LR
 
 | 软件包 | 分类 | 默认状态 | 说明 |
 | :--- | :--- | :---: | :--- |
-| **`kmod-rtl9617c-fxs`** | `Kernel modules → Sound Support` | H10 启用 / H01 屏蔽 | 原生 ARM64 `Le9641`/`Le9643` ZSI 驱动，导出 `/dev/fxs0`、ALSA `hw:0,0`、sysfs 与 `fxs0` LED 触发器 |
-| **`rtl9617c-fxs-tools`** | `Utilities` | H10 启用 / H01 屏蔽 | `fxs-bridge` 诊断工具（DTMF 监测 / 环回自检 / 回声 / TCP 原始音频桥接）及 `luci.rtl9617c-fxs` 后端 |
-| **`luci-app-rtl9617c-fxs`** | `LuCI → Applications` | H10 启用 / H01 屏蔽 | 全中文/英文 LuCI 管理界面（支持 Argon / Vantage / Bootstrap），无硬件时自动隐藏菜单 |
+| **`kmod-rtl9617c-fxs`** | `Kernel modules → Sound Support` | H10 / TYFZA1 启用 / H01 屏蔽 | 原生 ARM64 `Le9641`/`Le9643` ZSI 与 `PEF31001` PCM 驱动，导出 `/dev/fxs0`、ALSA `hw:0,0`、sysfs 与 `fxs0` LED 触发器 |
+| **`rtl9617c-fxs-tools`** | `Utilities` | H10 / TYFZA1 启用 / H01 屏蔽 | `fxs-bridge` 诊断工具（DTMF 监测 / 环回自检 / 回声 / TCP 原始音频桥接）及 `luci.rtl9617c-fxs` 后端 |
+| **`luci-app-rtl9617c-fxs`** | `LuCI → Applications` | H10 / TYFZA1 启用 / H01 屏蔽 | 全中文/英文 LuCI 管理界面（硬件诊断 + H.248 语音 + 56k 拨号三标签页，无硬件自动隐藏） |
+| **`rtl9617c-fxs-h248`** | `Network` | **可选（默认不启用）** | 轻量级纯 C11 H.248 / MEGACO（RFC 3525）运营商固话网关守护进程 `fxs-h248d`（零 Python 依赖、支持热插拔语音接口 IP 跟踪与主备 MGC 切换） |
 | **`rtl9617c-fxs-v90d`** | `Network` | **默认不勾选** | 可选复古 56k V.92/V.90 拨号 PPP 服务器 + `:8056` 实时 Web Audio 音频监听台 |
 
 ---
@@ -107,9 +113,21 @@ src-git rtl9617c https://github.com/crysister/rtl9617c-packages.git
 ./scripts/feeds install -a -p rtl9617c
 ```
 
-在 `make menuconfig` 中按需勾选 `kmod-rtl9617c-fxs`、`rtl9617c-fxs-tools`、`luci-app-rtl9617c-fxs`；如需体验复古 56k 拨号，再额外勾选 `Network → rtl9617c-fxs-v90d`。
+在 `make menuconfig` 中按需勾选 `kmod-rtl9617c-fxs`、`rtl9617c-fxs-tools`、`luci-app-rtl9617c-fxs`；如需直连运营商固话语音 VLAN，勾选 `Network → rtl9617c-fxs-h248`；如需体验复古 56k 拨号，再额外勾选 `Network → rtl9617c-fxs-v90d`（两者共享 `/dev/fxs0` 且自动互斥）。
 
-### 2. 启用复古 56k 拨号与实时听拨号音（可选）
+### 2. 启用 H.248 / MEGACO 运营商固话语音（可选）
+1. 在 LuCI 打开 **网络 → FXS 电话口与拨号 → H.248 / MEGACO 语音**，填写运营商语音逻辑接口（如 `voip` 或 `pon0.43`）、主 MGC/SBC IP 与物理端点 ID（默认 `USER0010100`），勾选启用并点击 **保存并应用**（或命令行配置）：
+   ```sh
+   uci set rtl9617c_h248.main.interface='voip'
+   uci set rtl9617c_h248.main.mgc_ip='10.x.x.x'
+   uci set rtl9617c_h248.main.term_id='USER0010100'
+   uci set rtl9617c_h248.main.enabled='1'
+   uci commit rtl9617c_h248
+   /etc/init.d/rtl9617c-fxs-h248 restart
+   ```
+2. 语音接口 DHCP 拿到地址或续租换 IP 时，`/etc/hotplug.d/iface/90-rtl9617c-fxs-h248` 会自动重启 `fxs-h248d` 并完成 `SC=ROOT` 与端点注册。
+
+### 3. 启用复古 56k 拨号与实时听拨号音（可选）
 1. 在 LuCI 打开 **网络 → FXS 电话口与拨号 → 56k 复古拨号入网（可选）**，勾选启用并点击 **保存并应用**（或命令行执行）：
    ```sh
    uci set rtl9617c_fxs_v90d.main.enabled='1'
@@ -129,6 +147,6 @@ src-git rtl9617c https://github.com/crysister/rtl9617c-packages.git
 
 ---
 
-## 📄 开源协议
+## 📄 开源协议与致谢
 
-本项目基于 **GNU General Public License v2.0** 协议开源（与 Linux 内核、OpenWrt 及 `libv90modem` 保持一致），详见 [LICENSE](LICENSE)。
+本项目基于 **GNU General Public License v2.0** 协议开源（与 Linux 内核、OpenWrt 及 `libv90modem` 保持一致），详见 [LICENSE](LICENSE)。`rtl9617c-fxs-h248` 为基于 RFC 3525 的纯 C11 洁净室实现，感谢社区对国内运营商 H.248 / IMS 互通抓包与协议细节的验证反馈。

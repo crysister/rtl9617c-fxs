@@ -566,7 +566,8 @@ static int dxs_load_firmware_locked(struct rtl9617c_fxs *fxs, const char *fw_nam
 	const struct firmware *fw = NULL;
 	u8 chip_rev = 0, rom_rev = 0, bit40 = 0, maj = 0, min = 0, step = 0;
 	u32 hdr[11];
-	u32 img_off = 0, img_sz = 0;
+	u32 rel_off = 0, img_sz = 0;
+	size_t img_off = 0;
 	char path_buf[96];
 	int i, ret;
 
@@ -611,7 +612,7 @@ static int dxs_load_firmware_locked(struct rtl9617c_fxs *fxs, const char *fw_nam
 		hdr[i] = get_unaligned_be32(fw->data + i * 4);
 
 	if (hdr[0] != DXS_FW_MAGIC_HDR || hdr[2] != DXS_FW_MAGIC_DXSF ||
-	    (size_t)hdr[1] + 44 != fw->size) {
+	    (size_t)hdr[1] != fw->size - 44U) {
 		dev_err(fxs->dev, "PEF31001 invalid DXSF header (0x%08x / 0x%08x / len=%u file=%zu)\n",
 			hdr[0], hdr[2], hdr[1], fw->size);
 		ret = -EINVAL;
@@ -620,13 +621,13 @@ static int dxs_load_firmware_locked(struct rtl9617c_fxs *fxs, const char *fw_nam
 
 	/* DXSF image offsets in hdr[5/7/9] are relative to byte 44 (0x2c) */
 	if (chip_rev == 1) {
-		img_off = 44U + hdr[5];
+		rel_off = hdr[5];
 		img_sz = hdr[6];
 	} else if (chip_rev == 2 && bit40 == 1) {
-		img_off = 44U + hdr[7];
+		rel_off = hdr[7];
 		img_sz = (hdr[8] > 24) ? (hdr[8] - 24) : 0;
 	} else if (chip_rev == 2 && bit40 == 0) {
-		img_off = 44U + hdr[9];
+		rel_off = hdr[9];
 		img_sz = (hdr[10] > 24) ? (hdr[10] - 24) : 0;
 	} else {
 		dev_err(fxs->dev, "PEF31001 unsupported chip_rev=%u bit40=%u\n",
@@ -635,8 +636,15 @@ static int dxs_load_firmware_locked(struct rtl9617c_fxs *fxs, const char *fw_nam
 		goto out_rel;
 	}
 
-	if (img_sz == 0 || (size_t)img_off + img_sz > fw->size) {
-		dev_err(fxs->dev, "PEF31001 patch bounds invalid (off=%u sz=%u file=%zu)\n",
+	if (img_sz == 0 || (size_t)rel_off > fw->size - 44U) {
+		dev_err(fxs->dev, "PEF31001 patch offset invalid (rel_off=%u sz=%u file=%zu)\n",
+			rel_off, img_sz, fw->size);
+		ret = -EINVAL;
+		goto out_rel;
+	}
+	img_off = 44U + (size_t)rel_off;
+	if ((size_t)img_sz > fw->size - img_off) {
+		dev_err(fxs->dev, "PEF31001 patch bounds invalid (off=%zu sz=%u file=%zu)\n",
 			img_off, img_sz, fw->size);
 		ret = -EINVAL;
 		goto out_rel;
