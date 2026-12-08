@@ -69,13 +69,31 @@ function get_ppp_status() {
 	};
 }
 
+function is_local_bind_addr(addr) {
+	if (!addr || addr === '127.0.0.1' || addr === '::1')
+		return true;
+	let res = run_cmd('ip -o addr show 2>/dev/null');
+	if (!res.ok || !length(res.output))
+		return false;
+	for (let line in split(res.output, /\n/)) {
+		let m = match(line, /\binet6?\s+([^\/\s]+)/);
+		if (m && m[1] === addr)
+			return true;
+	}
+	return false;
+}
+
 function get_v90d_live_json(port, bind_addr) {
 	if (!port || port <= 0)
 		return null;
 	let host = '127.0.0.1';
-	if (bind_addr && bind_addr !== '0.0.0.0' && match(bind_addr, /^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$/))
+	if (bind_addr && bind_addr !== '0.0.0.0' && bind_addr !== '::') {
+		if (!match(bind_addr, /^[0-9a-fA-F:.]+$/) || !is_local_bind_addr(bind_addr))
+			return null;
 		host = bind_addr;
-	let res = run_cmd(`wget -q -T 1 -O - http://${host}:${port}/status.json 2>/dev/null`);
+	}
+	let url_host = (index(host, ':') >= 0) ? `[${host}]` : host;
+	let res = run_cmd(`wget -q -T 1 -O - http://${url_host}:${port}/status.json 2>/dev/null`);
 	if (!res.ok || !length(res.output))
 		return null;
 	try {

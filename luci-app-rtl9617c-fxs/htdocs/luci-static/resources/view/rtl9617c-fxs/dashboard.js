@@ -15,27 +15,31 @@ var callSetHw = rpc.declare({
 	object: 'luci.rtl9617c-fxs',
 	method: 'set_hw',
 	params: ['ac_profile', 'highpass', 'dial_tone', 'auto_mode', 'tone', 'ring', 'state'],
-	expect: {}
+	expect: {},
+	reject: true
 });
 
 var callSelftest = rpc.declare({
 	object: 'luci.rtl9617c-fxs',
 	method: 'selftest',
-	expect: {}
+	expect: {},
+	reject: true
 });
 
 var callV90dControl = rpc.declare({
 	object: 'luci.rtl9617c-fxs',
 	method: 'v90d_control',
 	params: ['action'],
-	expect: {}
+	expect: {},
+	reject: true
 });
 
 var callH248Control = rpc.declare({
 	object: 'luci.rtl9617c-fxs',
 	method: 'h248_control',
 	params: ['action'],
-	expect: {}
+	expect: {},
+	reject: true
 });
 
 var callGetLog = rpc.declare({
@@ -105,6 +109,8 @@ return view.extend({
 				callSelftest().then(function(r) {
 					diagOut.textContent = (r && r.output) ? r.output : _('No output');
 					return callStatus().then(updateUI);
+				}).catch(function(err) {
+					diagOut.textContent = String(err && err.message ? err.message : err);
 				});
 			}
 		}, '⚡ ' + _('Hardware Loopback Self-Test'));
@@ -277,7 +283,22 @@ return view.extend({
 		var logPre = E('pre', { class: 'fx-log' }, _('Click Refresh to load dial-up logs...'));
 
 		var activeHttpBind = curHttpBind;
-		var activeHttpPort = parseInt(v90Cfg.http_port, 10) || 8056;
+		var initHttpPort = parseInt(v90Cfg.http_port, 10);
+		var activeHttpPort = isNaN(initHttpPort) ? 8056 : initHttpPort;
+
+		function rpcErrText(res) {
+			if (res && res.error) return String(res.error);
+			if (res && res.output) return String(res.output);
+			return 'exit ' + ((res && res.code != null) ? String(res.code) : '?');
+		}
+
+		function controlFailed(res) {
+			return (!res || !!res.error || res.ok === false);
+		}
+
+		function showRpcErr(err) {
+			ui.addNotification(null, E('p', String(err && err.message ? err.message : err)), 'error');
+		}
 
 		function isLoopbackPage() {
 			var h = window.location.hostname || '';
@@ -290,12 +311,13 @@ return view.extend({
 		}
 
 		function isMonReachableFromBrowser() {
-			return (activeHttpBind !== '127.0.0.1' || isLoopbackPage());
+			return ((activeHttpBind !== '127.0.0.1' && activeHttpBind !== '::1') || isLoopbackPage());
 		}
 
 		function getMonBase() {
 			var p = activeHttpPort || 8056;
-			var host = (activeHttpBind && activeHttpBind !== '0.0.0.0' && activeHttpBind !== '127.0.0.1')
+			var host = (activeHttpBind && activeHttpBind !== '0.0.0.0' && activeHttpBind !== '127.0.0.1' &&
+				activeHttpBind !== '::' && activeHttpBind !== '::1')
 				? activeHttpBind : window.location.hostname;
 			return 'http://' + formatUrlHost(host) + ':' + p;
 		}
@@ -479,7 +501,7 @@ return view.extend({
 							if (r && r.ok) ui.addNotification(null, E('p', _('FXS hardware parameters applied.')), 'info');
 							else ui.addNotification(null, E('p', _('Failed to apply FXS parameters.')), 'error');
 							return callStatus().then(updateUI);
-						});
+						}).catch(showRpcErr);
 					}
 				}, _('Apply Hardware Settings'))
 			])
@@ -494,10 +516,11 @@ return view.extend({
 					class: 'fx-btn',
 					disabled: canWrite ? null : 'disabled',
 					click: function() {
-						callSetHw('', '', '', '', '', '1', '').then(function() {
-							ui.addNotification(null, E('p', _('Ringing cadence started (stops automatically on off-hook).')), 'info');
+						callSetHw('', '', '', '', '', '1', '').then(function(r) {
+							if (r && r.ok) ui.addNotification(null, E('p', _('Ringing cadence started (stops automatically on off-hook).')), 'info');
+							else ui.addNotification(null, E('p', _('Failed to apply FXS parameters.')), 'error');
 							return callStatus().then(updateUI);
-						});
+						}).catch(showRpcErr);
 					}
 				}, '🔔 ' + _('Ring Test (Cadence)')),
 				E('button', {
@@ -505,9 +528,10 @@ return view.extend({
 					class: 'fx-btn',
 					disabled: canWrite ? null : 'disabled',
 					click: function() {
-						callSetHw('', '', '', '', 'off', '0', '').then(function() {
+						callSetHw('', '', '', '', 'off', '0', '').then(function(r) {
+							if (!r || !r.ok) ui.addNotification(null, E('p', _('Failed to apply FXS parameters.')), 'error');
 							return callStatus().then(updateUI);
-						});
+						}).catch(showRpcErr);
 					}
 				}, '⏹ ' + _('Stop Ring / Tone')),
 				selTestTone,
@@ -516,9 +540,10 @@ return view.extend({
 					class: 'fx-btn',
 					disabled: canWrite ? null : 'disabled',
 					click: function() {
-						callSetHw('', '', '', '', selTestTone.value, '', '').then(function() {
+						callSetHw('', '', '', '', selTestTone.value, '', '').then(function(r) {
+							if (!r || !r.ok) ui.addNotification(null, E('p', _('Failed to apply FXS parameters.')), 'error');
 							return callStatus().then(updateUI);
-						});
+						}).catch(showRpcErr);
 					}
 				}, '🎵 ' + _('Play Tone')),
 				btnLoopback
@@ -611,8 +636,8 @@ return view.extend({
 						}).then(function() {
 							return callH248Control(chkH248En.checked ? 'restart' : 'stop');
 						}).then(function(res) {
-							if (res && res.error) {
-								ui.addNotification(null, E('p', String(res.error)), 'error');
+							if (controlFailed(res)) {
+								ui.addNotification(null, E('p', rpcErrText(res)), 'error');
 							} else {
 								ui.addNotification(null, E('p', chkH248En.checked ? _('H.248 voice settings saved and service restarted.') : _('H.248 voice service stopped; FXS port released.')), 'info');
 							}
@@ -628,10 +653,10 @@ return view.extend({
 					disabled: canWrite ? null : 'disabled',
 					click: function() {
 						callH248Control('restart').then(function(res) {
-							if (res && res.error)
-								ui.addNotification(null, E('p', String(res.error)), 'error');
+							if (controlFailed(res))
+								ui.addNotification(null, E('p', rpcErrText(res)), 'error');
 							return callStatus().then(updateUI);
-						});
+						}).catch(showRpcErr);
 					}
 				}, _('Restart Service')),
 				E('button', {
@@ -640,10 +665,10 @@ return view.extend({
 					disabled: canWrite ? null : 'disabled',
 					click: function() {
 						callH248Control('stop').then(function(res) {
-							if (res && res.error)
-								ui.addNotification(null, E('p', String(res.error)), 'error');
+							if (controlFailed(res))
+								ui.addNotification(null, E('p', rpcErrText(res)), 'error');
 							return callStatus().then(updateUI);
-						});
+						}).catch(showRpcErr);
 					}
 				}, _('Stop Service'))
 			])
@@ -737,8 +762,8 @@ return view.extend({
 						}).then(function() {
 							return callV90dControl(chkV90En.checked ? 'restart' : 'stop');
 						}).then(function(res) {
-							if (res && res.error) {
-								ui.addNotification(null, E('p', String(res.error)), 'error');
+							if (controlFailed(res)) {
+								ui.addNotification(null, E('p', rpcErrText(res)), 'error');
 							} else {
 								ui.addNotification(null, E('p', chkV90En.checked ? _('56k dial-up settings saved and service restarted.') : _('56k dial-up service stopped; FXS port released for telephony.')), 'info');
 							}
@@ -754,10 +779,10 @@ return view.extend({
 					disabled: canWrite ? null : 'disabled',
 					click: function() {
 						callV90dControl('restart').then(function(res) {
-							if (res && res.error)
-								ui.addNotification(null, E('p', String(res.error)), 'error');
+							if (controlFailed(res))
+								ui.addNotification(null, E('p', rpcErrText(res)), 'error');
 							return callStatus().then(updateUI);
-						});
+						}).catch(showRpcErr);
 					}
 				}, _('Restart Service')),
 				E('button', {
@@ -767,10 +792,10 @@ return view.extend({
 					click: function() {
 						stopLiveAudio();
 						callV90dControl('stop').then(function(res) {
-							if (res && res.error)
-								ui.addNotification(null, E('p', String(res.error)), 'error');
+							if (controlFailed(res))
+								ui.addNotification(null, E('p', rpcErrText(res)), 'error');
 							return callStatus().then(updateUI);
-						});
+						}).catch(showRpcErr);
 					}
 				}, _('Stop Service'))
 			])
@@ -941,7 +966,9 @@ return view.extend({
 						kpiModemSub.textContent = _('Listening on /dev/fxs0');
 						v90StatusPill.className = (lv.state && lv.state !== 'standby') ? 'fx-pill accent' : 'fx-pill ok';
 						v90StatusPill.textContent = _('RUNNING') + ' (' + String(lv.state || 'standby').toUpperCase() + ')';
-						v90LiveText.textContent = _('Waiting for modem off-hook on RJ11 port. Built-in Web Audio monitor listening on port ') + port + '.';
+						v90LiveText.textContent = (activeHttpPort > 0)
+							? (_('Waiting for modem off-hook on RJ11 port. Built-in Web Audio monitor listening on port ') + activeHttpPort + '.')
+							: _('Listening on /dev/fxs0');
 					}
 				}
 			}

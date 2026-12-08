@@ -4,7 +4,7 @@ LUCI_TITLE:=LuCI management interface for RTL9617C FXS telephony & optional 56k 
 LUCI_DEPENDS:=@TARGET_rtl9617c +luci-base +kmod-rtl9617c-fxs +rtl9617c-fxs-tools +ucode +ucode-mod-fs +ucode-mod-uci +ucode-mod-ubus +rpcd +rpcd-mod-ucode
 LUCI_PKGARCH:=all
 PKG_VERSION:=1.0.0
-PKG_RELEASE:=2
+PKG_RELEASE:=3
 PKG_LICENSE:=GPL-2.0-only
 # CSSTidy 1.3 breaks CSS custom properties and responsive grid rules.
 CONFIG_LUCI_CSSTIDY:=
