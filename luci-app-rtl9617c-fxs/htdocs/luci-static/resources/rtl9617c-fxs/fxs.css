@@ -22,10 +22,10 @@
 	min-width: 0;
 }
 .rtlfxs *, .rtlfxs *::before, .rtlfxs *::after { box-sizing: border-box; }
-/* Apply system-dark fallback only on themes that support auto dark mode (never on light-only Material / OpenWrt2020) */
+/* Apply system-dark fallback only on themes that support auto dark mode (never on light-only Material / OpenWrt2020 or Vantage Light) */
 @media (prefers-color-scheme: dark) {
 	html[data-argon-mode="normal"] .rtlfxs,
-	html[data-vt-look-theme] .rtlfxs {
+	html[data-vt-look-theme]:not([data-darkmode="false"]) .rtlfxs {
 		--fx-border: var(--v-line, var(--border-color, #3c3c3c));
 		--fx-border-2: var(--v-line-2, var(--control-border, #515151));
 		--fx-muted: var(--v-text-3, var(--muted-text, #adb5bd));

@@ -69,10 +69,13 @@ function get_ppp_status() {
 	};
 }
 
-function get_v90d_live_json(port) {
+function get_v90d_live_json(port, bind_addr) {
 	if (!port || port <= 0)
 		return null;
-	let res = run_cmd(`wget -q -T 1 -O - http://127.0.0.1:${port}/status.json 2>/dev/null`);
+	let host = '127.0.0.1';
+	if (bind_addr && bind_addr !== '0.0.0.0' && match(bind_addr, /^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$/))
+		host = bind_addr;
+	let res = run_cmd(`wget -q -T 1 -O - http://${host}:${port}/status.json 2>/dev/null`);
 	if (!res.ok || !length(res.output))
 		return null;
 	try {
@@ -108,6 +111,7 @@ function read_v90d_cfg() {
 		remote_ip: sec.remote_ip || '192.168.1.251',
 		dns_ip: sec.dns_ip || '192.168.1.1',
 		http_port: sec.http_port || '8056',
+		http_bind: sec.http_bind || '127.0.0.1',
 		record: sec.record || '1',
 		auto_firewall: sec.auto_firewall || '1',
 		verbose: sec.verbose || '1'
@@ -157,7 +161,8 @@ return {
 				let v90d_running = v90d_installed ? check_v90d_running() : false;
 				let cfg = v90d_installed ? read_v90d_cfg() : null;
 				let port = cfg ? int(cfg.http_port || '8056') : 8056;
-				let live = (v90d_running && port > 0) ? get_v90d_live_json(port) : null;
+				let bind_addr = cfg ? (cfg.http_bind || '127.0.0.1') : '127.0.0.1';
+				let live = (v90d_running && port > 0) ? get_v90d_live_json(port, bind_addr) : null;
 				let rec_stat = stat('/var/run/rtl9617c-fxs/last_call.raw');
 
 				let h248_installed = (access('/usr/bin/fxs-h248d', 'x') === true);

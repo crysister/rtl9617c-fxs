@@ -23,6 +23,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -306,7 +307,96 @@ static void json_escape(char *dst, size_t dst_sz, const char *src)
 	dst[o] = '\0';
 }
 
-static void handle_status_json(int fd)
+/*
+ * Allow CORS ONLY when the browser's Origin header matches the exact same host
+ * as the HTTP Host header (e.g. LuCI on http://<router> fetching from
+ * http://<router>:8056). Never emit wildcard '*', blocking cross-site websites.
+ */
+static void extract_same_host_cors(const char *req, char *out, size_t out_sz)
+{
+	char host_val[128] = "", origin_val[160] = "";
+	const char *p = req;
+
+	out[0] = '\0';
+	while (p && *p) {
+		const char *eol = strstr(p, "\r\n");
+		size_t llen = eol ? (size_t)(eol - p) : strlen(p);
+		if (llen == 0)
+			break;
+		if (llen > 5 && strncasecmp(p, "Host:", 5) == 0 && !host_val[0]) {
+			const char *v = p + 5;
+			size_t vl = llen - 5;
+			while (vl > 0 && (*v == ' ' || *v == '\t')) { v++; vl--; }
+			while (vl > 0 && (v[vl - 1] == ' ' || v[vl - 1] == '\t')) vl--;
+			if (vl > 0 && vl < sizeof(host_val)) {
+				memcpy(host_val, v, vl);
+				host_val[vl] = '\0';
+			}
+		} else if (llen > 7 && strncasecmp(p, "Origin:", 7) == 0 && !origin_val[0]) {
+			const char *v = p + 7;
+			size_t vl = llen - 7;
+			while (vl > 0 && (*v == ' ' || *v == '\t')) { v++; vl--; }
+			while (vl > 0 && (v[vl - 1] == ' ' || v[vl - 1] == '\t')) vl--;
+			if (vl > 0 && vl < sizeof(origin_val)) {
+				memcpy(origin_val, v, vl);
+				origin_val[vl] = '\0';
+			}
+		}
+		if (!eol)
+			break;
+		p = eol + 2;
+	}
+
+	if (!host_val[0] || !origin_val[0])
+		return;
+	if (strncmp(origin_val, "http://", 7) != 0)
+		return;
+
+	/* Reject any control chars, whitespace, path, or userinfo in Origin */
+	for (const char *c = origin_val + 7; *c; c++) {
+		unsigned char uc = (unsigned char)*c;
+		if (uc <= 0x20 || uc >= 0x7f || *c == '/' || *c == '@' || *c == '?' || *c == '#')
+			return;
+	}
+
+	/* Strip port from Host and Origin host parts (handles IPv4/hostname and [IPv6]) */
+	const char *oh = origin_val + 7;
+	size_t oh_len = strlen(oh);
+	if (oh[0] == '[') {
+		const char *rb = strchr(oh, ']');
+		if (!rb)
+			return;
+		oh_len = (size_t)(rb - oh + 1);
+	} else {
+		const char *colon = strchr(oh, ':');
+		if (colon)
+			oh_len = (size_t)(colon - oh);
+	}
+
+	const char *hh = host_val;
+	size_t hh_len = strlen(hh);
+	if (hh[0] == '[') {
+		const char *rb = strchr(hh, ']');
+		if (!rb)
+			return;
+		hh_len = (size_t)(rb - hh + 1);
+	} else {
+		const char *colon = strchr(hh, ':');
+		if (colon)
+			hh_len = (size_t)(colon - hh);
+	}
+
+	if (oh_len == 0 || oh_len != hh_len || strncasecmp(oh, hh, oh_len) != 0)
+		return;
+
+	int n = snprintf(out, out_sz,
+			 "Access-Control-Allow-Origin: %s\r\nVary: Origin\r\n",
+			 origin_val);
+	if (n <= 0 || (size_t)n >= out_sz)
+		out[0] = '\0';
+}
+
+static void handle_status_json(int fd, const char *cors_hdr)
 {
 	struct fxs_mon_status st;
 	char esc_state[192], esc_dialed[384], esc_mod[192], esc_ec[288];
@@ -348,8 +438,10 @@ static void handle_status_json(int fd)
 		"HTTP/1.1 200 OK\r\n"
 		"Content-Type: application/json\r\n"
 		"Cache-Control: no-store\r\n"
+		"%s"
 		"Content-Length: %d\r\n"
-		"Connection: close\r\n\r\n", blen);
+		"Connection: close\r\n\r\n",
+		cors_hdr ? cors_hdr : "", blen);
 	if (hlen < 0 || (size_t)hlen >= sizeof(resp))
 		return;
 
@@ -357,14 +449,14 @@ static void handle_status_json(int fd)
 		send_all(fd, body, (size_t)blen);
 }
 
-static void handle_last_wav(int fd)
+static void handle_last_wav(int fd, const char *cors_hdr)
 {
 	int rfd;
 	FILE *fp;
 	uint8_t magic[8];
 	struct stat st;
 	uint8_t hdr[44];
-	char resp[256];
+	char resp[512];
 	int16_t rx[80], mix[80];
 	uint8_t tx_g711[80];
 
@@ -412,8 +504,10 @@ static void handle_last_wav(int fd)
 		"HTTP/1.1 200 OK\r\n"
 		"Content-Type: audio/wav\r\n"
 		"Cache-Control: no-store\r\n"
+		"%s"
 		"Content-Length: %llu\r\n"
 		"Connection: close\r\n\r\n",
+		cors_hdr ? cors_hdr : "",
 		(unsigned long long)(data_bytes64 + 44ULL));
 	if (hlen < 0 || (size_t)hlen >= sizeof(resp) ||
 	    send_all(fd, resp, (size_t)hlen) < 0 ||
@@ -439,9 +533,9 @@ static void handle_last_wav(int fd)
 	fclose(fp);
 }
 
-static void handle_stream(int fd, int wav, int mode_m1)
+static void handle_stream(int fd, int wav, int mode_m1, const char *cors_hdr)
 {
-	char resp[256];
+	char resp[512];
 	int one = 1;
 	uint32_t rp;
 	int16_t out[160];
@@ -453,8 +547,10 @@ static void handle_stream(int fd, int wav, int mode_m1)
 		"HTTP/1.1 200 OK\r\n"
 		"Content-Type: %s\r\n"
 		"Cache-Control: no-store\r\n"
+		"%s"
 		"Connection: close\r\n\r\n",
-		wav ? "audio/wav" : "application/octet-stream");
+		wav ? "audio/wav" : "application/octet-stream",
+		cors_hdr ? cors_hdr : "");
 	if (hlen < 0 || (size_t)hlen >= sizeof(resp) ||
 	    send_all(fd, resp, (size_t)hlen) < 0)
 		return;
@@ -535,6 +631,9 @@ static void *client_thread(void *arg)
 		goto done;
 	}
 
+	char cors_hdr[224];
+	extract_same_host_cors(req, cors_hdr, sizeof(cors_hdr));
+
 	int mode_m1 = (strstr(path, "mode=m2") == NULL);
 
 	if (strcmp(path, "/") == 0 || strncmp(path, "/?", 2) == 0 || strcmp(path, "/index.html") == 0) {
@@ -550,13 +649,13 @@ static void *client_thread(void *arg)
 		    send_all(fd, hdr, (size_t)hlen) == 0)
 			send_all(fd, INDEX_HTML, blen);
 	} else if (strncmp(path, "/status.json", 12) == 0) {
-		handle_status_json(fd);
+		handle_status_json(fd, cors_hdr);
 	} else if (strncmp(path, "/last.wav", 9) == 0) {
-		handle_last_wav(fd);
+		handle_last_wav(fd, cors_hdr);
 	} else if (strncmp(path, "/stream.pcm", 11) == 0) {
-		handle_stream(fd, 0, mode_m1);
+		handle_stream(fd, 0, mode_m1, cors_hdr);
 	} else if (strncmp(path, "/stream.wav", 11) == 0) {
-		handle_stream(fd, 1, mode_m1);
+		handle_stream(fd, 1, mode_m1, cors_hdr);
 	} else {
 		const char *nf = "HTTP/1.1 404 Not Found\r\nContent-Length: 9\r\nConnection: close\r\n\r\nNot Found";
 		send_all(fd, nf, strlen(nf));

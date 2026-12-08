@@ -101,6 +101,7 @@ enum call_state {
 
 struct h248_opts {
 	char            local_ip[MEGACO_IP_MAX];
+	char            bind_ifname[32];
 	uint16_t        local_port;
 	char            mgc_ip[MEGACO_IP_MAX];
 	uint16_t        mgc_port;
@@ -162,12 +163,18 @@ struct h248_state {
 	uint32_t         next_tid;
 	uint32_t         root_tid;
 	uint32_t         term_tid;
+	uint32_t         ka_tid;
 	uint32_t         last_rx_tid;
 	int64_t          last_reg_tx_ms;
+	int64_t          last_ka_ok_ms;
+	int64_t          ka_tx_ms;
+	bool             ka_pending;
+	int              missed_ka;
 	int64_t          last_mgc_rx_ms;
 	int64_t          last_bad_src_log_ms;
 	uint32_t         reg_count;
 	int              last_error;
+	bool             status_dirty;
 
 	/* Armed event RequestIDs from SBC Modify */
 	uint32_t         req_id_hook;
@@ -208,6 +215,8 @@ struct h248_state {
 	pthread_t        audio_tid;
 	bool             audio_thread_started;
 	bool             audio_want;
+	bool             audio_open;
+	bool             ring_active;
 	bool             rtp_active;
 	uint32_t         rtp_gen;
 	struct sockaddr_in rtp_peer;
@@ -354,6 +363,25 @@ static void fxs_set_tone(struct h248_state *st, int tone)
 
 static void fxs_set_ring(struct h248_state *st, bool on)
 {
+	pthread_mutex_lock(&st->audio_lock);
+	st->ring_active = on;
+	if (on && !st->audio_want && st->audio_open) {
+		/* Wait briefly for audio thread teardown to finish closing /dev/fxs0
+		 * so its final STANDBY ioctl cannot race with and cancel incoming ring. */
+		struct timespec ts;
+		clock_gettime(CLOCK_MONOTONIC, &ts);
+		ts.tv_nsec += 100000000L;
+		if (ts.tv_nsec >= 1000000000L) {
+			ts.tv_sec++;
+			ts.tv_nsec -= 1000000000L;
+		}
+		while (st->audio_open && !st->audio_want && !g_stop) {
+			if (pthread_cond_timedwait(&st->audio_cond, &st->audio_lock, &ts) == ETIMEDOUT)
+				break;
+		}
+	}
+	pthread_mutex_unlock(&st->audio_lock);
+
 	(void)sysfs_write(st, "ring", on ? "1" : "0");
 }
 
@@ -469,6 +497,9 @@ static void *audio_thread_main(void *arg)
 			usleep(100000);
 			continue;
 		}
+		pthread_mutex_lock(&st->audio_lock);
+		st->audio_open = true;
+		pthread_mutex_unlock(&st->audio_lock);
 
 		int active = FXS_ST_ACTIVE;
 		(void)ioctl(fxs_fd, FXS_IOC_SET_STATE, &active);
@@ -582,15 +613,6 @@ static void *audio_thread_main(void *arg)
 					pthread_mutex_unlock(&st->audio_lock);
 					continue;
 				}
-				if (st->opt.symmetric_rtp && from.sin_port != peer.sin_port && from.sin_port != 0) {
-					peer.sin_port = from.sin_port;
-					pthread_mutex_lock(&st->audio_lock);
-					if (st->rtp_gen == rgen) {
-						st->rtp_peer.sin_port = from.sin_port;
-						st->peer_port = ntohs(from.sin_port);
-					}
-					pthread_mutex_unlock(&st->audio_lock);
-				}
 
 				if (n < RTP_HDR_LEN)
 					continue;
@@ -622,6 +644,17 @@ static void *audio_thread_main(void *arg)
 				size_t plen = end - hdr;
 				if (plen < PCM_FRAME_SAMPLES)
 					continue;
+
+				/* Only learn symmetric RTP port after validating RFC 3550 G.711 packet */
+				if (st->opt.symmetric_rtp && from.sin_port != peer.sin_port && from.sin_port != 0) {
+					peer.sin_port = from.sin_port;
+					pthread_mutex_lock(&st->audio_lock);
+					if (st->rtp_gen == rgen) {
+						st->rtp_peer.sin_port = from.sin_port;
+						st->peer_port = ntohs(from.sin_port);
+					}
+					pthread_mutex_unlock(&st->audio_lock);
+				}
 
 				enum g711_codec rx_c = (pt == 0) ? G711_PCMU : G711_PCMA;
 				/* Support 20ms (160B) or 40ms (320B) peer packets */
@@ -660,13 +693,21 @@ static void *audio_thread_main(void *arg)
 			}
 		}
 
-		/* Cleanly stop tones & put SLIC back to standby before closing /dev/fxs0 */
+		/* Cleanly stop tones & put SLIC back to standby (unless incoming ring took over) */
 		int off = FXS_TONE_OFF;
 		int stby = FXS_ST_STANDBY;
+		pthread_mutex_lock(&st->audio_lock);
+		bool set_standby = (!st->ring_active && !st->audio_want);
+		pthread_mutex_unlock(&st->audio_lock);
 		(void)ioctl(fxs_fd, FXS_IOC_SET_TONE, &off);
-		(void)ioctl(fxs_fd, FXS_IOC_SET_STATE, &stby);
+		if (set_standby)
+			(void)ioctl(fxs_fd, FXS_IOC_SET_STATE, &stby);
 		close(fxs_fd);
 		fxs_fd = -1;
+		pthread_mutex_lock(&st->audio_lock);
+		st->audio_open = false;
+		pthread_cond_broadcast(&st->audio_cond);
+		pthread_mutex_unlock(&st->audio_lock);
 	}
 
 	return NULL;
@@ -843,6 +884,27 @@ static const struct tx_cache_entry *tx_cache_find(const struct h248_state *st,
 	return NULL;
 }
 
+static bool is_valid_rtp_peer_ip(const struct h248_state *st, const struct in_addr *addr)
+{
+	uint32_t ip = ntohl(addr->s_addr);
+	uint8_t a = (uint8_t)(ip >> 24);
+	uint8_t b = (uint8_t)((ip >> 16) & 0xffu);
+
+	/* Reject 0.0.0.0/8, loopback 127.0.0.0/8, link-local 169.254.0.0/16,
+	 * multicast 224.0.0.0/4, reserved/broadcast 240.0.0.0/4. */
+	if (a == 0 || a == 127 || a >= 224)
+		return false;
+	if (a == 169 && b == 254)
+		return false;
+
+	struct in_addr local;
+	if (inet_pton(AF_INET, st->opt.local_ip, &local) == 1 &&
+	    local.s_addr == addr->s_addr)
+		return false;
+
+	return true;
+}
+
 static void media_set_rtp_peer(struct h248_state *st, const char *ip, uint16_t port,
 			       enum g711_codec codec)
 {
@@ -850,8 +912,12 @@ static void media_set_rtp_peer(struct h248_state *st, const char *ip, uint16_t p
 	memset(&peer, 0, sizeof(peer));
 	peer.sin_family = AF_INET;
 	peer.sin_port = htons(port);
-	if (inet_pton(AF_INET, ip, &peer.sin_addr) != 1)
+	if (port == 0 || inet_pton(AF_INET, ip, &peer.sin_addr) != 1 ||
+	    !is_valid_rtp_peer_ip(st, &peer.sin_addr)) {
+		LOGW("Rejected invalid/disallowed RTP peer %s:%u in SDP",
+		     ip ? ip : "(null)", (unsigned)port);
 		return;
+	}
 
 	pthread_mutex_lock(&st->audio_lock);
 	st->rtp_peer = peer;
@@ -922,6 +988,21 @@ static void send_register_term(struct h248_state *st, uint32_t ack_tid)
 		(void)send_mgc(st, buf, (size_t)n, NULL);
 		LOGI("Sent SC=%s (tid=%u) to %s:%u",
 		     st->opt.term_id, tid, st->active_mgc_ip, (unsigned)st->active_mgc_port);
+	}
+}
+
+static void send_keepalive(struct h248_state *st, int64_t now)
+{
+	char buf[256];
+	uint32_t tid = st->next_tid++;
+	int n = megaco_fmt_keepalive(buf, sizeof(buf), st->active_ver, st->opt.mid, tid);
+	if (n > 0) {
+		st->ka_tid = tid;
+		st->ka_pending = true;
+		st->ka_tx_ms = now;
+		(void)send_mgc(st, buf, (size_t)n, NULL);
+		LOGD(st, "Sent keepalive AV=ROOT (tid=%u) to %s:%u",
+		     tid, st->active_mgc_ip, (unsigned)st->active_mgc_port);
 	}
 }
 
@@ -1051,6 +1132,7 @@ static void handle_request(struct h248_state *st, const struct megaco_msg *msg,
 	const struct megaco_cmd *add_phys = NULL;
 	const struct megaco_cmd *add_eph = NULL;
 	const struct megaco_cmd *sub_first = NULL;
+	const struct megaco_cmd *sub_second = NULL;
 
 	for (size_t i = 0; i < msg->num_cmds; i++) {
 		const struct megaco_cmd *c = &msg->cmds[i];
@@ -1065,6 +1147,8 @@ static void handle_request(struct h248_state *st, const struct megaco_msg *msg,
 			has_sub = true;
 			if (!sub_first)
 				sub_first = c;
+			else if (!sub_second)
+				sub_second = c;
 		}
 	}
 
@@ -1131,22 +1215,15 @@ static void handle_request(struct h248_state *st, const struct megaco_msg *msg,
 		} else {
 			rlen = megaco_fmt_reply_subtract(reply, sizeof(reply), st->active_ver,
 							 st->opt.mid, msg->tx_id, cid,
-							 sub_first->term, NULL);
+							 sub_first->term,
+							 sub_second ? sub_second->term : NULL);
 		}
 		LOGI("Context Subtract C=%u term=%s (tid=%u)", cid, sub_first->term, msg->tx_id);
 		clear_call_state(st);
 	} else if (msg->num_cmds > 0) {
-		/* Modify / AuditValue / ServiceChange */
+		/* Modify / AuditValue / ServiceChange (may contain multiple commands in one context) */
 		const struct megaco_cmd *first = &msg->cmds[0];
-		const char *cmd_tok = "MF";
-		if (first->type == MEGACO_CMD_AUDIT_VALUE)
-			cmd_tok = "AV";
-		else if (first->type == MEGACO_CMD_AUDIT_CAP)
-			cmd_tok = "AC";
-		else if (first->type == MEGACO_CMD_SERVICE_CHANGE)
-			cmd_tok = "SC";
-		else if (first->type == MEGACO_CMD_MOVE)
-			cmd_tok = "MV";
+		bool trigger_rereg = false;
 
 		for (size_t i = 0; i < msg->num_cmds; i++) {
 			const struct megaco_cmd *c = &msg->cmds[i];
@@ -1174,19 +1251,30 @@ static void handle_request(struct h248_state *st, const struct megaco_msg *msg,
 						 "%s", c->sc_handoff_ip);
 					if (c->sc_handoff_port > 0)
 						st->active_mgc_port = c->sc_handoff_port;
-					LOGI("MGC HandOff accepted -> %s:%u",
+					trigger_rereg = true;
+					LOGI("MGC HandOff accepted -> %s:%u (re-registering)",
 					     st->active_mgc_ip, (unsigned)st->active_mgc_port);
 				} else if (strcasecmp(c->sc_method, "RS") == 0 ||
-					   strcasecmp(c->sc_method, "FO") == 0) {
-					LOGI("SBC requested ServiceChange %s on %s",
+					   strcasecmp(c->sc_method, "FO") == 0 ||
+					   strcasecmp(c->sc_method, "Restart") == 0 ||
+					   strcasecmp(c->sc_method, "Forced") == 0) {
+					trigger_rereg = true;
+					LOGI("SBC requested ServiceChange %s on %s (re-registering)",
 					     c->sc_method, c->term);
 				}
 			}
 		}
 
-		rlen = megaco_fmt_reply_simple(reply, sizeof(reply), st->active_ver, st->opt.mid,
-					       msg->tx_id, first->ctx_kind, first->ctx_id,
-					       cmd_tok, first->term);
+		rlen = megaco_fmt_reply_cmds(reply, sizeof(reply), st->active_ver, st->opt.mid,
+					     msg->tx_id, first->ctx_kind, first->ctx_id,
+					     msg->cmds, msg->num_cmds);
+		if (trigger_rereg) {
+			st->reg = REG_UNREGISTERED;
+			st->ka_pending = false;
+			st->missed_ka = 0;
+			st->last_reg_tx_ms = 0;
+			st->status_dirty = true;
+		}
 	}
 
 	if (rlen > 0) {
@@ -1197,6 +1285,8 @@ static void handle_request(struct h248_state *st, const struct megaco_msg *msg,
 
 static void handle_reply(struct h248_state *st, const struct megaco_msg *msg)
 {
+	int64_t now = now_mono_ms();
+
 	if (msg->version >= 1 && msg->version <= 3)
 		st->active_ver = msg->version;
 
@@ -1205,6 +1295,16 @@ static void handle_reply(struct h248_state *st, const struct megaco_msg *msg)
 		LOGW("MGC returned error ER=%d for tid=%u", msg->error_code, msg->tx_id);
 		if (msg->error_code == 500 || msg->error_code == 510 || msg->error_code == 430) {
 			st->reg = REG_UNREGISTERED;
+			st->ka_pending = false;
+			st->missed_ka = 0;
+			st->last_reg_tx_ms = 0;
+			st->status_dirty = true;
+		} else if (st->ka_pending && msg->tx_id == st->ka_tid &&
+			   msg->error_code == 501) {
+			/* MGC is reachable even if it does not implement MG-initiated AV=ROOT */
+			st->ka_pending = false;
+			st->missed_ka = 0;
+			st->last_ka_ok_ms = now;
 		}
 		return;
 	}
@@ -1225,22 +1325,35 @@ static void handle_reply(struct h248_state *st, const struct megaco_msg *msg)
 		}
 	}
 
-	if (msg->tx_id == st->root_tid) {
+	if (st->ka_pending && msg->tx_id == st->ka_tid) {
+		st->ka_pending = false;
+		st->missed_ka = 0;
+		st->last_ka_ok_ms = now;
+		LOGD(st, "Keepalive AV=ROOT acknowledged (tid=%u)", msg->tx_id);
+	} else if (msg->tx_id == st->root_tid) {
 		LOGI("SC=ROOT accepted (tid=%u, ver=%d); registering %s",
 		     msg->tx_id, st->active_ver, st->opt.term_id);
 		send_register_term(st, msg->tx_id);
 	} else if (msg->tx_id == st->term_tid) {
-		if (st->reg != REG_REGISTERED) {
+		bool newly_reg = (st->reg != REG_REGISTERED);
+		if (newly_reg) {
 			st->reg_count++;
 			LOGI("H.248 registered with MGC %s:%u (term=%s, ver=%d)",
 			     st->active_mgc_ip, (unsigned)st->active_mgc_port,
 			     st->opt.term_id, st->active_ver);
 		}
 		st->reg = REG_REGISTERED;
+		st->ka_pending = false;
+		st->missed_ka = 0;
+		st->last_ka_ok_ms = now;
+		st->status_dirty = true;
+		/* If handset was already off-hook before registration finished, notify now */
+		if (newly_reg && st->hook_off && st->call == CALL_DIALING)
+			send_notify_hook(st, "al/of");
 	}
 }
 
-static void handle_udp_packet(struct h248_state *st, const char *buf, size_t len,
+static bool handle_udp_packet(struct h248_state *st, const char *buf, size_t len,
 			      const struct sockaddr_in *from)
 {
 	if (!is_allowed_mgc(st, from)) {
@@ -1254,11 +1367,13 @@ static void handle_udp_packet(struct h248_state *st, const char *buf, size_t len
 			     sip, (unsigned)ntohs(from->sin_port),
 			     (unsigned long long)st->mgc_bad_src);
 		}
-		return;
+		return false;
 	}
 
+	int64_t now = now_mono_ms();
 	st->mgc_rx++;
-	st->last_mgc_rx_ms = now_mono_ms();
+	st->last_mgc_rx_ms = now;
+	st->status_dirty = true;
 	if (st->opt.verbose) {
 		char sip[INET_ADDRSTRLEN];
 		inet_ntop(AF_INET, &from->sin_addr, sip, sizeof(sip));
@@ -1269,17 +1384,26 @@ static void handle_udp_packet(struct h248_state *st, const char *buf, size_t len
 	struct megaco_slice slices[MEGACO_MAX_MSGS];
 	size_t nmsgs = megaco_split_messages(buf, len, slices, MEGACO_MAX_MSGS);
 	for (size_t i = 0; i < nmsgs; i++) {
-		struct megaco_msg msg;
-		if (megaco_parse(slices[i].ptr, slices[i].len, &msg) != 0) {
+		struct megaco_msg txs[MEGACO_MAX_MSGS];
+		size_t ntx = megaco_parse_all(slices[i].ptr, slices[i].len, txs, MEGACO_MAX_MSGS);
+		if (ntx == 0) {
 			LOGD(st, "Ignored unparseable MEGACO slice (%zu B)", slices[i].len);
 			continue;
 		}
-		if (msg.tx_type == MEGACO_TX_REQUEST)
-			handle_request(st, &msg, from);
-		else if (msg.tx_type == MEGACO_TX_REPLY)
-			handle_reply(st, &msg);
-		/* PN (Pending) and K (Ack) require no response */
+		for (size_t j = 0; j < ntx; j++) {
+			if (txs[j].tx_type == MEGACO_TX_REQUEST) {
+				/* Any valid request from active MGC confirms liveness */
+				st->last_ka_ok_ms = now;
+				st->ka_pending = false;
+				st->missed_ka = 0;
+				handle_request(st, &txs[j], from);
+			} else if (txs[j].tx_type == MEGACO_TX_REPLY) {
+				handle_reply(st, &txs[j]);
+			}
+			/* PN (Pending) and K (Ack) require no response */
+		}
 	}
+	return true;
 }
 
 static void handle_hook_change(struct h248_state *st, bool new_off)
@@ -1411,6 +1535,7 @@ static void tick_registration(struct h248_state *st, int64_t now)
 							 "%s", st->opt.mgc_ip);
 						st->active_mgc_port = st->opt.mgc_port;
 					}
+					st->status_dirty = true;
 					LOGW("MGC registration timeout -> switching to %s MGC %s:%u",
 					     st->using_backup ? "backup" : "primary",
 					     st->active_mgc_ip, (unsigned)st->active_mgc_port);
@@ -1418,16 +1543,33 @@ static void tick_registration(struct h248_state *st, int64_t now)
 			}
 			send_register_root(st);
 		}
+	} else if (st->ka_pending) {
+		/* Wait up to 10 s for keepalive reply; drop to unregistered after 2 misses */
+		if ((now - st->ka_tx_ms) >= 10000) {
+			st->missed_ka++;
+			if (st->missed_ka >= 2) {
+				LOGW("MGC %s:%u keepalive timeout (%d misses) -> dropping to unregistered for failover/re-register",
+				     st->active_mgc_ip, (unsigned)st->active_mgc_port, st->missed_ka);
+				st->reg = REG_UNREGISTERED;
+				st->ka_pending = false;
+				st->missed_ka = 0;
+				st->last_reg_tx_ms = 0;
+				st->status_dirty = true;
+			} else {
+				send_keepalive(st, now);
+			}
+		}
 	} else {
-		/* Periodic keepalive re-registration when idle */
+		/* Periodic lightweight AV=ROOT keepalive when idle (does not reset SBC events) */
 		int64_t ka_ms = (int64_t)st->opt.keepalive_sec * 1000LL;
-		if (st->call == CALL_IDLE && (now - st->last_reg_tx_ms) >= ka_ms) {
-			send_register_root(st);
+		int64_t ref_ms = (st->last_ka_ok_ms > 0) ? st->last_ka_ok_ms : st->last_reg_tx_ms;
+		if (st->call == CALL_IDLE && (now - ref_ms) >= ka_ms) {
+			send_keepalive(st, now);
 		}
 	}
 }
 
-static int bind_udp(const char *ip, uint16_t port)
+static int bind_udp(const char *ip, uint16_t port, const char *ifname)
 {
 	int fd = socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0);
 	if (fd < 0)
@@ -1435,6 +1577,13 @@ static int bind_udp(const char *ip, uint16_t port)
 
 	int one = 1;
 	(void)setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+	if (ifname && ifname[0]) {
+		if (setsockopt(fd, SOL_SOCKET, SO_BINDTODEVICE,
+			       ifname, (socklen_t)(strlen(ifname) + 1)) != 0) {
+			LOGW("SO_BINDTODEVICE(%s) failed: %s (continuing with IP bind %s:%u)",
+			     ifname, strerror(errno), ip ? ip : "*", (unsigned)port);
+		}
+	}
 
 	struct sockaddr_in addr;
 	memset(&addr, 0, sizeof(addr));
@@ -1461,6 +1610,7 @@ static void usage(const char *prog)
 	fprintf(stderr,
 		"Usage: %s -L <local_ip> -M <mgc_ip> [options]\n"
 		"  -L <ip>      Local voice IPv4 address (required)\n"
+		"  -i <netdev>  Optional voice Linux netdev for SO_BINDTODEVICE\n"
 		"  -P <port>    Local H.248 UDP port (default: 2944)\n"
 		"  -M <ip>      Primary MGC/SBC IPv4 address (required)\n"
 		"  -p <port>    Primary MGC/SBC UDP port (default: 2944)\n"
@@ -1531,11 +1681,15 @@ int main(int argc, char **argv)
 	snprintf(st.opt.lock_path, sizeof(st.opt.lock_path), "%s", FXS_LOCK_PATH);
 
 	int optc;
-	while ((optc = getopt(argc, argv, "L:P:M:p:B:b:I:F:T:E:R:c:a:d:V:t:m:k:nsHD:S:J:K:vh")) != -1) {
+	while ((optc = getopt(argc, argv, "L:i:P:M:p:B:b:I:F:T:E:R:c:a:d:V:t:m:k:nsHD:S:J:K:vh")) != -1) {
 		switch (optc) {
 		case 'L':
 			if (!megaco_valid_ipv4(optarg)) { LOGE("Invalid local IP: %s", optarg); return 2; }
 			snprintf(st.opt.local_ip, sizeof(st.opt.local_ip), "%s", optarg);
+			break;
+		case 'i':
+			if (!safe_id_str(optarg, sizeof(st.opt.bind_ifname))) { LOGE("Invalid netdev: %s", optarg); return 2; }
+			snprintf(st.opt.bind_ifname, sizeof(st.opt.bind_ifname), "%s", optarg);
 			break;
 		case 'P':
 			if (!parse_port(optarg, &st.opt.local_port)) { LOGE("Invalid local port: %s", optarg); return 2; }
@@ -1645,10 +1799,10 @@ int main(int argc, char **argv)
 				 st.opt.local_ip, (unsigned)st.opt.local_port);
 	}
 
-	(void)ensure_dir_mode(FXS_RUN_DIR, 0750);
+	(void)ensure_dir_mode(FXS_RUN_DIR, 0700);
 
 	/* Exclusive flock on /dev/fxs0 lockfile to prevent concurrent daemons */
-	st.lock_fd = open(st.opt.lock_path, O_RDWR | O_CREAT | O_CLOEXEC, 0640);
+	st.lock_fd = open(st.opt.lock_path, O_RDWR | O_CREAT | O_CLOEXEC, 0600);
 	if (st.lock_fd < 0 || flock(st.lock_fd, LOCK_EX | LOCK_NB) != 0) {
 		LOGE("Cannot acquire exclusive FXS lock %s (another daemon active?): %s",
 		     st.opt.lock_path, strerror(errno));
@@ -1657,7 +1811,7 @@ int main(int argc, char **argv)
 		return 1;
 	}
 
-	st.mgc_sock = bind_udp(st.opt.local_ip, st.opt.local_port);
+	st.mgc_sock = bind_udp(st.opt.local_ip, st.opt.local_port, st.opt.bind_ifname);
 	if (st.mgc_sock < 0) {
 		LOGE("Failed to bind H.248 UDP %s:%u: %s",
 		     st.opt.local_ip, (unsigned)st.opt.local_port, strerror(errno));
@@ -1665,7 +1819,7 @@ int main(int argc, char **argv)
 		return 1;
 	}
 
-	st.rtp_sock = bind_udp(st.opt.local_ip, st.opt.rtp_port);
+	st.rtp_sock = bind_udp(st.opt.local_ip, st.opt.rtp_port, st.opt.bind_ifname);
 	if (st.rtp_sock < 0) {
 		LOGE("Failed to bind RTP UDP %s:%u: %s",
 		     st.opt.local_ip, (unsigned)st.opt.rtp_port, strerror(errno));
@@ -1718,7 +1872,9 @@ int main(int argc, char **argv)
 	     st.opt.local_ip, (unsigned)st.opt.rtp_port,
 	     st.opt.codec == G711_PCMU ? "PCMU" : "PCMA");
 
-	int64_t last_status_ms = 0;
+	int64_t last_status_ms = now_mono_ms();
+	enum reg_state prev_reg = st.reg;
+	enum call_state prev_call = st.call;
 	write_status_json(&st);
 
 	while (!g_stop) {
@@ -1735,18 +1891,22 @@ int main(int argc, char **argv)
 					     (struct sockaddr *)&from, &flen);
 			if (n > 0) {
 				buf[n] = '\0';
-				handle_udp_packet(&st, buf, (size_t)n, &from);
-				write_status_json(&st);
-				last_status_ms = now_mono_ms();
+				(void)handle_udp_packet(&st, buf, (size_t)n, &from);
 			}
 		}
 
 		now = now_mono_ms();
 		poll_hook_and_digits(&st, now);
 
-		if (now - last_status_ms >= 2000) {
+		bool state_changed = (st.reg != prev_reg || st.call != prev_call);
+		if (state_changed ||
+		    (st.status_dirty && (now - last_status_ms) >= 250) ||
+		    (now - last_status_ms) >= 2000) {
 			write_status_json(&st);
 			last_status_ms = now;
+			prev_reg = st.reg;
+			prev_call = st.call;
+			st.status_dirty = false;
 		}
 	}
 

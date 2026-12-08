@@ -44,6 +44,8 @@
 #include <linux/slab.h>
 #include <linux/ioctl.h>
 #include <linux/gpio/consumer.h>
+#include <linux/mfd/syscon.h>
+#include <linux/regmap.h>
 
 #if IS_ENABLED(CONFIG_SND_PCM)
 #include <sound/core.h>
@@ -53,7 +55,13 @@
 
 #define DRV_NAME		"rtl9617c-fxs"
 
-/* Taurus (RTL9617C) MMIO high-alias physical addresses (no overlap with DMA_LSO) */
+/* Taurus (RTL9617C) SoC global syscon offsets (base 0xf4320000) */
+#define TAURUS_GLB_PIN_MUX_1_OFF	0x0f4
+#define TAURUS_GLB_GPIO_MUX_2_OFF	0x108
+#define TAURUS_GLB_PSDS_INIT_OFF	0x22c
+#define TAURUS_PIN_MUX_1_FXS_MASK	(BIT(4) | BIT(6))
+
+/* Fallback MMIO high-alias physical addresses (used only if DT lacks syscon) */
 #define TAURUS_PSDS_INIT_BASE	0x4f432022cULL
 #define TAURUS_PSDS_INIT_SIZE	0x04
 #define TAURUS_PSDS_POWER	BIT(5)
@@ -235,6 +243,7 @@ struct rtl9617c_fxs {
 	struct device *chrdev;
 	bool removed;
 
+	struct regmap *glb_regmap;
 	void __iomem *psds_init;
 	void __iomem *pinctrl;
 	void __iomem *spi;
@@ -242,8 +251,8 @@ struct rtl9617c_fxs {
 	void __iomem *dma_ssp;
 	void __iomem *ssp0;
 
-	u32 saved_mux1;
-	u32 saved_gpio2;
+	u32 saved_mux1_bits;
+	u32 saved_gpio2_bits;
 	u32 gpio2_clear_mask;
 	bool pinmux_applied;
 	bool ready;
@@ -521,9 +530,41 @@ static int vp_mpi_cmd(struct rtl9617c_fxs *fxs, u8 ec, u8 cmd)
 
 /* ---------------- Cortina SSP0 + DMA_SSP Hardware Control ---------------- */
 
+static u32 fxs_glb_read(struct rtl9617c_fxs *fxs, u32 off)
+{
+	u32 val = 0;
+
+	if (fxs->glb_regmap) {
+		regmap_read(fxs->glb_regmap, off, &val);
+		return val;
+	}
+	if (off == TAURUS_GLB_PSDS_INIT_OFF)
+		return fxs->psds_init ? readl(fxs->psds_init) : TAURUS_PSDS_POWER;
+	if (fxs->pinctrl && off >= 0x0f0 && off < 0x0f0 + TAURUS_PINCTRL_SIZE)
+		return readl(fxs->pinctrl + (off - 0x0f0));
+	return 0;
+}
+
+static void fxs_glb_update_bits(struct rtl9617c_fxs *fxs, u32 off, u32 mask, u32 val)
+{
+	if (!mask)
+		return;
+	if (fxs->glb_regmap) {
+		regmap_update_bits(fxs->glb_regmap, off, mask, val);
+		return;
+	}
+	if (fxs->pinctrl && off >= 0x0f0 && off < 0x0f0 + TAURUS_PINCTRL_SIZE) {
+		u32 cur = readl(fxs->pinctrl + (off - 0x0f0));
+
+		writel((cur & ~mask) | (val & mask), fxs->pinctrl + (off - 0x0f0));
+	}
+}
+
 static inline bool fxs_psds_clock_ready(struct rtl9617c_fxs *fxs)
 {
-	return !fxs->psds_init || !!(readl(fxs->psds_init) & TAURUS_PSDS_POWER);
+	if (!fxs->glb_regmap && !fxs->psds_init)
+		return true;
+	return !!(fxs_glb_read(fxs, TAURUS_GLB_PSDS_INIT_OFF) & TAURUS_PSDS_POWER);
 }
 
 static void ssp0_dma_start(struct rtl9617c_fxs *fxs)
@@ -2317,7 +2358,8 @@ static int fxs_init_pef31001_locked(struct rtl9617c_fxs *fxs)
 			 "no PEF31001 DuSLIC-XS detected on PER_SPI (reg0x06=0x%04x rx=%*ph "
 			 "mux1=0x%08x gpio2=0x%08x spi_ctrl=0x%08x)\n",
 			 rb, (int)sizeof(raw_rx), raw_rx,
-			 readl(fxs->pinctrl + 0x04), readl(fxs->pinctrl + 0x18),
+			 fxs_glb_read(fxs, TAURUS_GLB_PIN_MUX_1_OFF),
+			 fxs_glb_read(fxs, TAURUS_GLB_GPIO_MUX_2_OFF),
 			 readl(fxs->spi + PER_SPI_CTRL));
 		return ret;
 	}
@@ -2372,16 +2414,25 @@ static int fxs_activate_device(struct rtl9617c_fxs *fxs)
 	enum fxs_slic_type req_type = fxs->req_type;
 	int ret;
 
+	if (READ_ONCE(fxs->stopping) || READ_ONCE(fxs->removed))
+		return -ESHUTDOWN;
+
 	/*
 	 * Pinmux: PMUX_104 (SSP0) | PMUX_106 (PER_SPI / voip_spi).
 	 * On PEF31001 boards (TYFZA1), GPIO_206 and GPIO_207 are LED_PWR_G / LED_PPP_G,
 	 * so only clear GPIO_200..203 (0x000f) and GPIO_208..211 (0x0f00).
 	 * On Le964x ZSI boards (PT1500-H10), keep original 0x0fc0 mask untouched.
+	 * Use syscon regmap_update_bits() and save/restore only the exact FXS bits
+	 * so concurrent pinctrl/LED changes on sibling bits are never clobbered.
 	 */
-	fxs->saved_mux1  = readl(fxs->pinctrl + 0x04);
-	fxs->saved_gpio2 = readl(fxs->pinctrl + 0x18);
-	writel(fxs->saved_mux1 | BIT(4) | BIT(6), fxs->pinctrl + 0x04);
-	writel(fxs->saved_gpio2 & ~fxs->gpio2_clear_mask, fxs->pinctrl + 0x18);
+	fxs->saved_mux1_bits  = fxs_glb_read(fxs, TAURUS_GLB_PIN_MUX_1_OFF) &
+				TAURUS_PIN_MUX_1_FXS_MASK;
+	fxs->saved_gpio2_bits = fxs_glb_read(fxs, TAURUS_GLB_GPIO_MUX_2_OFF) &
+				fxs->gpio2_clear_mask;
+	fxs_glb_update_bits(fxs, TAURUS_GLB_PIN_MUX_1_OFF,
+			    TAURUS_PIN_MUX_1_FXS_MASK, TAURUS_PIN_MUX_1_FXS_MASK);
+	fxs_glb_update_bits(fxs, TAURUS_GLB_GPIO_MUX_2_OFF,
+			    fxs->gpio2_clear_mask, 0);
 	fxs->pinmux_applied = true;
 
 	led_trigger_register_simple("fxs0", &fxs->led_trig);
@@ -2444,6 +2495,13 @@ static int fxs_activate_device(struct rtl9617c_fxs *fxs)
 		unsigned long dflags;
 
 		spin_lock_irqsave(&fxs_dev_lock, dflags);
+		if (READ_ONCE(fxs->stopping) || READ_ONCE(fxs->removed)) {
+			spin_unlock_irqrestore(&fxs_dev_lock, dflags);
+			kobject_put(&fxs->cdev->kobj);
+			fxs->cdev = NULL;
+			ret = -ESHUTDOWN;
+			goto err_powerdown;
+		}
 		fxs_active_dev = fxs;
 		spin_unlock_irqrestore(&fxs_dev_lock, dflags);
 	}
@@ -2532,8 +2590,10 @@ err_led:
 	}
 	ssp0_dma_stop(fxs);
 	if (fxs->pinmux_applied) {
-		writel(fxs->saved_mux1, fxs->pinctrl + 0x04);
-		writel(fxs->saved_gpio2, fxs->pinctrl + 0x18);
+		fxs_glb_update_bits(fxs, TAURUS_GLB_PIN_MUX_1_OFF,
+				    TAURUS_PIN_MUX_1_FXS_MASK, fxs->saved_mux1_bits);
+		fxs_glb_update_bits(fxs, TAURUS_GLB_GPIO_MUX_2_OFF,
+				    fxs->gpio2_clear_mask, fxs->saved_gpio2_bits);
 		fxs->pinmux_applied = false;
 	}
 	return ret;
@@ -2623,13 +2683,18 @@ static int rtl9617c_fxs_probe(struct platform_device *pdev)
 				(0x0000000fU | 0x00000f00U) :
 				(0x0000000fU | 0x00000fc0U);
 
-	fxs->psds_init = ioremap(TAURUS_PSDS_INIT_BASE, TAURUS_PSDS_INIT_SIZE);
-	fxs->pinctrl   = ioremap(TAURUS_PINCTRL_BASE, TAURUS_PINCTRL_SIZE);
+	fxs->glb_regmap = syscon_regmap_lookup_by_compatible("realtek,taurus-soc");
+	if (IS_ERR(fxs->glb_regmap)) {
+		fxs->glb_regmap = NULL;
+		fxs->psds_init = ioremap(TAURUS_PSDS_INIT_BASE, TAURUS_PSDS_INIT_SIZE);
+		fxs->pinctrl   = ioremap(TAURUS_PINCTRL_BASE, TAURUS_PINCTRL_SIZE);
+	}
 	fxs->spi     = ioremap(TAURUS_PER_SPI_BASE, TAURUS_PER_SPI_SIZE);
 	fxs->dma_glb = ioremap(TAURUS_DMA_GLB_SSP_BASE, TAURUS_DMA_GLB_SSP_SIZE);
 	fxs->dma_ssp = ioremap(TAURUS_DMA_SSP_BASE, TAURUS_DMA_SSP_SIZE);
 	fxs->ssp0    = ioremap(TAURUS_SSP0_BASE, TAURUS_SSP0_SIZE);
-	if (!fxs->pinctrl || !fxs->spi || !fxs->dma_glb || !fxs->dma_ssp || !fxs->ssp0) {
+	if ((!fxs->glb_regmap && !fxs->pinctrl) ||
+	    !fxs->spi || !fxs->dma_glb || !fxs->dma_ssp || !fxs->ssp0) {
 		ret = -ENOMEM;
 		goto err_unmap;
 	}
@@ -2734,6 +2799,12 @@ static void rtl9617c_fxs_remove(struct platform_device *pdev)
 	cancel_delayed_work_sync(&fxs->init_work);
 	cancel_delayed_work_sync(&fxs->poll_work);
 
+	/* Ensure an in-flight fxs_activate_device() never leaves fxs_active_dev dangling */
+	spin_lock_irqsave(&fxs_dev_lock, flags);
+	if (fxs_active_dev == fxs)
+		fxs_active_dev = NULL;
+	spin_unlock_irqrestore(&fxs_dev_lock, flags);
+
 	mutex_lock(&fxs->timer_lock);
 	hrtimer_cancel(&fxs->pcm_timer);
 	mutex_unlock(&fxs->timer_lock);
@@ -2769,8 +2840,10 @@ static void rtl9617c_fxs_remove(struct platform_device *pdev)
 	dma_free_coherent(dev, SSP_NUM_DESC * sizeof(*fxs->tx_desc), fxs->tx_desc, fxs->tx_desc_dma);
 
 	if (fxs->pinmux_applied) {
-		writel(fxs->saved_mux1, fxs->pinctrl + 0x04);
-		writel(fxs->saved_gpio2, fxs->pinctrl + 0x18);
+		fxs_glb_update_bits(fxs, TAURUS_GLB_PIN_MUX_1_OFF,
+				    TAURUS_PIN_MUX_1_FXS_MASK, fxs->saved_mux1_bits);
+		fxs_glb_update_bits(fxs, TAURUS_GLB_GPIO_MUX_2_OFF,
+				    fxs->gpio2_clear_mask, fxs->saved_gpio2_bits);
 		fxs->pinmux_applied = false;
 	}
 
@@ -2778,7 +2851,8 @@ static void rtl9617c_fxs_remove(struct platform_device *pdev)
 	iounmap(fxs->dma_ssp);
 	iounmap(fxs->dma_glb);
 	iounmap(fxs->spi);
-	iounmap(fxs->pinctrl);
+	if (fxs->pinctrl)
+		iounmap(fxs->pinctrl);
 	if (fxs->psds_init)
 		iounmap(fxs->psds_init);
 

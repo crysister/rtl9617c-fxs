@@ -14,6 +14,7 @@
 
 #define MEGACO_MAX_MSGS      4
 #define MEGACO_MAX_CMDS      8
+#define MEGACO_MAX_PARSE_DEPTH 8
 #define MEGACO_TERM_MAX      48
 #define MEGACO_IP_MAX        20
 #define MEGACO_CID_MAX       32
@@ -117,8 +118,13 @@ struct megaco_slice {
 size_t megaco_split_messages(const char *buf, size_t len,
 			     struct megaco_slice *out, size_t max_out);
 
-/* Parse a single MEGACO text message slice into `out`. Returns 0 on success, <0 on invalid input. */
+/* Parse a single MEGACO text message slice into `out` (first transaction). Returns 0 on success, <0 on invalid input. */
 int megaco_parse(const char *buf, size_t len, struct megaco_msg *out);
+
+/* Parse all transactions sharing one MEGACO header (e.g. P=1{...} T=2{...}) into `out[0..max_out-1]`.
+ * Returns number of transactions parsed (0 on invalid/truncated input). */
+size_t megaco_parse_all(const char *buf, size_t len,
+			struct megaco_msg *out, size_t max_out);
 
 /* Parse an SDP block (text inside L{...} or R{...}). Returns 0 if c= and m=audio are valid. */
 int megaco_parse_sdp(const char *buf, size_t len, struct megaco_sdp *out);
@@ -136,6 +142,10 @@ int megaco_fmt_sc_root(char *buf, size_t cap, int hdr_ver, int req_ver,
 int megaco_fmt_sc_term(char *buf, size_t cap, int ver, const char *mid,
 		       uint32_t tid, const char *term, uint32_t ack_tid);
 
+/* Lightweight RFC 3525 keepalive (AuditValue on ROOT; does not wipe SBC event subscriptions). */
+int megaco_fmt_keepalive(char *buf, size_t cap, int ver, const char *mid,
+			 uint32_t tid);
+
 int megaco_fmt_notify_hook(char *buf, size_t cap, int ver, const char *mid,
 			   uint32_t tid, uint32_t ctx_id, const char *term,
 			   uint32_t req_id, const char *evt_name, bool with_ts);
@@ -147,6 +157,11 @@ int megaco_fmt_notify_digits(char *buf, size_t cap, int ver, const char *mid,
 int megaco_fmt_reply_simple(char *buf, size_t cap, int ver, const char *mid,
 			    uint32_t tid, enum megaco_ctx_kind ctx_kind, uint32_t ctx_id,
 			    const char *cmd_tok, const char *term);
+
+/* Format a Reply covering one or more commands in the same context (e.g. multi-Modify). */
+int megaco_fmt_reply_cmds(char *buf, size_t cap, int ver, const char *mid,
+			  uint32_t tid, enum megaco_ctx_kind ctx_kind, uint32_t ctx_id,
+			  const struct megaco_cmd *cmds, size_t num_cmds);
 
 int megaco_fmt_reply_add(char *buf, size_t cap, int ver, const char *mid,
 			 uint32_t tid, uint32_t ctx_id, const char *phys_term,

@@ -360,27 +360,37 @@ static void extract_caller_id(const char *buf, size_t len, char out[MEGACO_CID_M
 		if (buf[i] == '"') {
 			size_t j = i + 1;
 			size_t n = 0;
+			size_t total_digits = 0;
 			char tmp[MEGACO_CID_MAX];
-			while (j < len && buf[j] != '"' && n + 1 < sizeof(tmp)) {
-				if (isdigit((unsigned char)buf[j]) || buf[j] == '+')
-					tmp[n++] = buf[j];
+			while (j < len && buf[j] != '"') {
+				if (isdigit((unsigned char)buf[j]) || buf[j] == '+') {
+					total_digits++;
+					if (n + 1 < sizeof(tmp))
+						tmp[n++] = buf[j];
+				}
 				j++;
 			}
 			tmp[n] = '\0';
-			if (n >= 3 && n <= 20) {
+			if (total_digits >= 3 && total_digits <= 20 && n == total_digits) {
 				memcpy(out, tmp, n + 1);
 				return;
 			}
+			/* Always advance past the real closing quote so quotes stay paired */
 			i = j;
 		}
 	}
 }
 
-static void parse_signals_body(const char *buf, size_t len, struct megaco_cmd *cmd)
+static void parse_signals_body_depth(const char *buf, size_t len,
+				     struct megaco_cmd *cmd, unsigned int depth)
 {
+	if (depth >= MEGACO_MAX_PARSE_DEPTH)
+		return;
+
 	size_t pos = skip_ws(buf, len, 0);
 	if (pos >= len) {
-		cmd->signals_empty = true;
+		if (depth == 0)
+			cmd->signals_empty = true;
 		return;
 	}
 
@@ -407,6 +417,13 @@ static void parse_signals_body(const char *buf, size_t len, struct megaco_cmd *c
 		}
 		const char *tok = buf + start;
 		pos = skip_ws(buf, len, pos);
+		/* Handle SignalList ID syntax: SL=1{andisp{...}, al/ri} */
+		if (pos < len && buf[pos] == '=') {
+			pos = skip_ws(buf, len, pos + 1);
+			while (pos < len && is_tok_char(buf[pos]))
+				pos++;
+			pos = skip_ws(buf, len, pos);
+		}
 		const char *sub_ptr = NULL;
 		size_t sub_len = 0;
 		if (pos < len && buf[pos] == '{') {
@@ -436,13 +453,22 @@ static void parse_signals_body(const char *buf, size_t len, struct megaco_cmd *c
 		} else if (tok_ieq(tok, tlen, "SL") || tok_ieq(tok, tlen, "SignalList")) {
 			/* Signal list: SL=1{andisp{...}, al/ri} */
 			if (sub_ptr && sub_len > 0)
-				parse_signals_body(sub_ptr, sub_len, cmd);
+				parse_signals_body_depth(sub_ptr, sub_len, cmd, depth + 1);
 		}
 	}
 }
 
-static void parse_media_body(const char *buf, size_t len, struct megaco_cmd *cmd)
+static void parse_signals_body(const char *buf, size_t len, struct megaco_cmd *cmd)
 {
+	parse_signals_body_depth(buf, len, cmd, 0);
+}
+
+static void parse_media_body_depth(const char *buf, size_t len,
+				   struct megaco_cmd *cmd, unsigned int depth)
+{
+	if (depth >= MEGACO_MAX_PARSE_DEPTH)
+		return;
+
 	size_t pos = 0;
 	while (pos < len) {
 		pos = skip_ws(buf, len, pos);
@@ -484,10 +510,15 @@ static void parse_media_body(const char *buf, size_t len, struct megaco_cmd *cmd
 					cmd->has_local_sdp = true;
 			} else if (tok_ieq(tok, tlen, "ST") || tok_ieq(tok, tlen, "Stream") ||
 				   tok_ieq(tok, tlen, "M") || tok_ieq(tok, tlen, "Media")) {
-				parse_media_body(sub, slen, cmd);
+				parse_media_body_depth(sub, slen, cmd, depth + 1);
 			}
 		}
 	}
+}
+
+static void parse_media_body(const char *buf, size_t len, struct megaco_cmd *cmd)
+{
+	parse_media_body_depth(buf, len, cmd, 0);
 }
 
 static void parse_sc_body(const char *buf, size_t len, struct megaco_cmd *cmd)
@@ -860,15 +891,15 @@ static void parse_tx_body(const char *buf, size_t len, struct megaco_msg *msg)
 	}
 }
 
-int megaco_parse(const char *buf, size_t len, struct megaco_msg *out)
+size_t megaco_parse_all(const char *buf, size_t len,
+			struct megaco_msg *out, size_t max_out)
 {
-	if (!buf || len == 0 || !out)
-		return -1;
-	memset(out, 0, sizeof(*out));
+	if (!buf || len == 0 || !out || max_out == 0)
+		return 0;
 
 	size_t pos = skip_ws(buf, len, 0);
 	if (pos >= len)
-		return -1;
+		return 0;
 
 	/* Header: !/<ver> <mid> or MEGACO/<ver> <mid> */
 	if (pos + 2 < len && buf[pos] == '!' && buf[pos + 1] == '/') {
@@ -876,7 +907,7 @@ int megaco_parse(const char *buf, size_t len, struct megaco_msg *out)
 	} else if (starts_with_icase(buf + pos, len - pos, "MEGACO/")) {
 		pos += 7;
 	} else {
-		return -1;
+		return 0;
 	}
 
 	size_t vs = pos;
@@ -884,8 +915,7 @@ int megaco_parse(const char *buf, size_t len, struct megaco_msg *out)
 		pos++;
 	uint32_t ver = 0;
 	if (!parse_u32(buf + vs, pos - vs, &ver) || ver < 1 || ver > 3)
-		return -1;
-	out->version = (int)ver;
+		return 0;
 
 	pos = skip_ws(buf, len, pos);
 	/* Parse MID (e.g. [10.0.0.1]:2944, <10.0.0.1>:2944, domain.com:2944) */
@@ -894,13 +924,18 @@ int megaco_parse(const char *buf, size_t len, struct megaco_msg *out)
 		pos++;
 	size_t mlen = pos - ms;
 	if (mlen == 0)
-		return -1;
-	if (mlen >= sizeof(out->mid))
-		mlen = sizeof(out->mid) - 1;
-	memcpy(out->mid, buf + ms, mlen);
-	out->mid[mlen] = '\0';
+		return 0;
+	char mid[MEGACO_MID_MAX];
+	if (mlen >= sizeof(mid))
+		mlen = sizeof(mid) - 1;
+	memcpy(mid, buf + ms, mlen);
+	mid[mlen] = '\0';
 
-	/* Parse top-level transactions (T=, P=, PN=, K{}) */
+	size_t count = 0;
+	bool pending_ack = false;
+	uint32_t pending_ack_id = 0;
+
+	/* Parse top-level transactions (T=, P=, PN=, K{}) without overwriting earlier ones */
 	while (pos < len) {
 		pos = skip_ws(buf, len, pos);
 		if (pos >= len)
@@ -926,10 +961,13 @@ int megaco_parse(const char *buf, size_t len, struct megaco_msg *out)
 						p2++;
 					uint32_t aid = 0;
 					if (parse_u32(buf + ns, p2 - ns, &aid)) {
-						out->has_ack = true;
-						out->ack_tx_id = aid;
-						if (out->tx_type == MEGACO_TX_NONE)
-							out->tx_type = MEGACO_TX_ACK;
+						if (count > 0) {
+							out[count - 1].has_ack = true;
+							out[count - 1].ack_tx_id = aid;
+						} else {
+							pending_ack = true;
+							pending_ack_id = aid;
+						}
 					}
 					pos = end + 1;
 					continue;
@@ -969,15 +1007,44 @@ int megaco_parse(const char *buf, size_t len, struct megaco_msg *out)
 			continue;
 		size_t end = find_matching_brace(buf, len, pos);
 		if (end >= len)
-			return -1; /* Truncated/unterminated transaction */
+			return 0; /* Truncated/unterminated transaction */
 
-		out->tx_type = tx_t;
-		out->tx_id = tid;
-		parse_tx_body(buf + pos + 1, end - (pos + 1), out);
+		if (count < max_out) {
+			struct megaco_msg *m = &out[count++];
+			memset(m, 0, sizeof(*m));
+			m->version = (int)ver;
+			memcpy(m->mid, mid, mlen + 1);
+			m->tx_type = tx_t;
+			m->tx_id = tid;
+			if (pending_ack) {
+				m->has_ack = true;
+				m->ack_tx_id = pending_ack_id;
+				pending_ack = false;
+			}
+			parse_tx_body(buf + pos + 1, end - (pos + 1), m);
+		}
 		pos = end + 1;
 	}
 
-	return (out->tx_type != MEGACO_TX_NONE) ? 0 : -1;
+	if (count == 0 && pending_ack) {
+		struct megaco_msg *m = &out[count++];
+		memset(m, 0, sizeof(*m));
+		m->version = (int)ver;
+		memcpy(m->mid, mid, mlen + 1);
+		m->tx_type = MEGACO_TX_ACK;
+		m->has_ack = true;
+		m->ack_tx_id = pending_ack_id;
+	}
+
+	return count;
+}
+
+int megaco_parse(const char *buf, size_t len, struct megaco_msg *out)
+{
+	if (!out)
+		return -1;
+	memset(out, 0, sizeof(*out));
+	return (megaco_parse_all(buf, len, out, 1) >= 1) ? 0 : -1;
 }
 
 static int check_sn(int r, size_t cap)
@@ -1016,6 +1083,14 @@ int megaco_fmt_sc_term(char *buf, size_t cap, int ver, const char *mid,
 			     "!/%d %s\nT=%u{C=-{SC=%s{SV{MT=RS,RE=\"901\"}}}}\n",
 			     ver, mid, tid, term);
 	}
+	return check_sn(r, cap);
+}
+
+int megaco_fmt_keepalive(char *buf, size_t cap, int ver, const char *mid,
+			 uint32_t tid)
+{
+	int r = snprintf(buf, cap, "!/%d %s\nT=%u{C=-{AV=ROOT{}}}\n",
+			 ver, mid, tid);
 	return check_sn(r, cap);
 }
 
@@ -1084,6 +1159,63 @@ int megaco_fmt_reply_simple(char *buf, size_t cap, int ver, const char *mid,
 	int r = snprintf(buf, cap, "!/%d %s\nP=%u{C=%s{%s=%s}}\n",
 			 ver, mid, tid, ctx_s, cmd_tok, term);
 	return check_sn(r, cap);
+}
+
+static const char *cmd_type_to_tok(enum megaco_cmd_type t)
+{
+	switch (t) {
+	case MEGACO_CMD_ADD:            return "A";
+	case MEGACO_CMD_MODIFY:         return "MF";
+	case MEGACO_CMD_MOVE:           return "MV";
+	case MEGACO_CMD_SUBTRACT:       return "S";
+	case MEGACO_CMD_AUDIT_VALUE:    return "AV";
+	case MEGACO_CMD_AUDIT_CAP:      return "AC";
+	case MEGACO_CMD_NOTIFY:         return "N";
+	case MEGACO_CMD_SERVICE_CHANGE: return "SC";
+	default:                        return "MF";
+	}
+}
+
+int megaco_fmt_reply_cmds(char *buf, size_t cap, int ver, const char *mid,
+			  uint32_t tid, enum megaco_ctx_kind ctx_kind, uint32_t ctx_id,
+			  const struct megaco_cmd *cmds, size_t num_cmds)
+{
+	if (!cmds || num_cmds == 0)
+		return -1;
+	if (num_cmds == 1)
+		return megaco_fmt_reply_simple(buf, cap, ver, mid, tid,
+					       ctx_kind, ctx_id,
+					       cmd_type_to_tok(cmds[0].type),
+					       cmds[0].term);
+
+	char ctx_s[16];
+	if (ctx_kind == MEGACO_CTX_SPECIFIC && ctx_id > 0)
+		snprintf(ctx_s, sizeof(ctx_s), "%u", ctx_id);
+	else if (ctx_kind == MEGACO_CTX_ALL)
+		snprintf(ctx_s, sizeof(ctx_s), "*");
+	else
+		snprintf(ctx_s, sizeof(ctx_s), "-");
+
+	int off = snprintf(buf, cap, "!/%d %s\nP=%u{C=%s{", ver, mid, tid, ctx_s);
+	if (off <= 0 || (size_t)off >= cap)
+		return -1;
+	size_t pos = (size_t)off;
+
+	for (size_t i = 0; i < num_cmds; i++) {
+		int r = snprintf(buf + pos, cap - pos, "%s%s=%s",
+				 (i > 0) ? "," : "",
+				 cmd_type_to_tok(cmds[i].type),
+				 cmds[i].term);
+		if (r <= 0 || (size_t)r >= cap - pos)
+			return -1;
+		pos += (size_t)r;
+	}
+
+	int tail = snprintf(buf + pos, cap - pos, "}}\n");
+	if (tail <= 0 || (size_t)tail >= cap - pos)
+		return -1;
+	pos += (size_t)tail;
+	return (int)pos;
 }
 
 int megaco_fmt_reply_add(char *buf, size_t cap, int ver, const char *mid,

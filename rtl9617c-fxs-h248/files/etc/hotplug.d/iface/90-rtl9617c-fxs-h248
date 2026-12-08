@@ -9,6 +9,28 @@ enabled="$(uci -q get rtl9617c_h248.main.enabled || echo 0)"
 cfg_iface="$(uci -q get rtl9617c_h248.main.interface || echo voip)"
 [ -n "$cfg_iface" ] || exit 0
 
-if [ "$INTERFACE" = "$cfg_iface" ] || [ "$DEVICE" = "$cfg_iface" ]; then
-	/etc/init.d/rtl9617c-fxs-h248 restart >/dev/null 2>&1 &
+if [ "$INTERFACE" != "$cfg_iface" ] && [ "$DEVICE" != "$cfg_iface" ]; then
+	exit 0
 fi
+
+# On DHCP lease renewal (ifupdate), avoid killing active calls if the bound IP has not changed.
+if [ "$ACTION" = "ifupdate" ] && pidof fxs-h248d >/dev/null 2>&1; then
+	status_file="/var/run/rtl9617c-fxs/h248_status.json"
+	if [ -r "$status_file" ]; then
+		running_ip="$(sed -n 's/.*"local_ip"[[:space:]]*:[[:space:]]*"\([0-9.]*\)".*/\1/p' "$status_file" | head -n 1)"
+		current_ip="$(uci -q get rtl9617c_h248.main.local_ip || true)"
+		if [ -z "$current_ip" ]; then
+			. /lib/functions/network.sh
+			network_flush_cache
+			network_get_ipaddr current_ip "$cfg_iface" 2>/dev/null || current_ip=""
+			if [ -z "$current_ip" ] && [ -n "$DEVICE" ]; then
+				current_ip="$(ip -4 -o addr show dev "$DEVICE" scope global 2>/dev/null | awk '{sub(/\/.*/,"",$4); print $4; exit}')"
+			fi
+		fi
+		if [ -n "$running_ip" ] && [ "$running_ip" = "$current_ip" ]; then
+			exit 0
+		fi
+	fi
+fi
+
+/etc/init.d/rtl9617c-fxs-h248 reload >/dev/null 2>&1 &

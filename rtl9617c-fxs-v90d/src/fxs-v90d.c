@@ -20,6 +20,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/file.h>
 #include <sys/ioctl.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
@@ -69,6 +70,7 @@ enum fxs_tone_mode {
 };
 
 #define FXS_RUN_DIR             "/var/run/rtl9617c-fxs"
+#define FXS_LOCK_PATH           FXS_RUN_DIR "/fxs0.lock"
 #define FXS_DEFAULT_PPPD_LOG    FXS_RUN_DIR "/fxs-pppd.log"
 #define FXS_DEFAULT_PPP_IFNAME  "ppp-fxs0"
 #define FXS_DBM0_MIN            (-40)
@@ -1333,6 +1335,15 @@ int main(int argc, char **argv)
 
 	(void)ensure_runtime_dir(FXS_RUN_DIR);
 
+	int lock_fd = open(FXS_LOCK_PATH, O_RDWR | O_CREAT | O_CLOEXEC, 0600);
+	if (lock_fd < 0 || flock(lock_fd, LOCK_EX | LOCK_NB) != 0) {
+		LOG("ERR: cannot acquire exclusive FXS lock %s (another daemon active?): %s",
+		    FXS_LOCK_PATH, strerror(errno));
+		if (lock_fd >= 0)
+			close(lock_fd);
+		return 1;
+	}
+
 	signal(SIGINT, on_sig);
 	signal(SIGTERM, on_sig);
 	signal(SIGPIPE, SIG_IGN);
@@ -1379,5 +1390,7 @@ int main(int argc, char **argv)
 	sysfs_write_str("tone", "off");
 	sysfs_write_str("state", "standby");
 	sysfs_write_str("auto_mode", "1");
+	(void)flock(lock_fd, LOCK_UN);
+	close(lock_fd);
 	return 0;
 }

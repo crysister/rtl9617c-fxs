@@ -21,13 +21,17 @@
 #include <math.h>
 #include <poll.h>
 #include <signal.h>
+#include <sys/file.h>
 #include <sys/ioctl.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <arpa/inet.h>
 
 #define FXS_DEV			"/dev/fxs0"
+#define FXS_RUN_DIR		"/var/run/rtl9617c-fxs"
+#define FXS_LOCK_PATH		FXS_RUN_DIR "/fxs0.lock"
 #define FXS_IOC_MAGIC		'F'
 #define FXS_IOC_GET_HOOK	_IOR(FXS_IOC_MAGIC, 1, int)
 #define FXS_IOC_SET_STATE	_IOW(FXS_IOC_MAGIC, 2, int)
@@ -45,6 +49,41 @@ static void on_sig(int sig)
 {
 	(void)sig;
 	g_stop = 1;
+}
+
+static int fxs_acquire_lock(void)
+{
+	struct stat st;
+	if (lstat(FXS_RUN_DIR, &st) != 0) {
+		if (mkdir(FXS_RUN_DIR, 0700) != 0 && errno != EEXIST) {
+			perror("mkdir " FXS_RUN_DIR);
+			return -1;
+		}
+	} else if (!S_ISDIR(st.st_mode)) {
+		fprintf(stderr, "Refusing non-directory %s\n", FXS_RUN_DIR);
+		return -1;
+	}
+
+	int lfd = open(FXS_LOCK_PATH, O_RDWR | O_CREAT | O_CLOEXEC, 0600);
+	if (lfd < 0) {
+		perror("open " FXS_LOCK_PATH);
+		return -1;
+	}
+	if (flock(lfd, LOCK_EX | LOCK_NB) != 0) {
+		fprintf(stderr, "Cannot acquire %s: another FXS daemon (fxs-h248d / fxs-v90d) is active\n",
+			FXS_LOCK_PATH);
+		close(lfd);
+		return -1;
+	}
+	return lfd;
+}
+
+static void fxs_release_lock(int lfd)
+{
+	if (lfd >= 0) {
+		(void)flock(lfd, LOCK_UN);
+		close(lfd);
+	}
 }
 
 /* Goertzel power at target frequency over N samples */
@@ -104,6 +143,9 @@ static char decode_dtmf(const int16_t *s, int n)
 
 static int cmd_monitor(void)
 {
+	int lfd = fxs_acquire_lock();
+	if (lfd < 0)
+		return 1;
 	int fd = open(FXS_DEV, O_RDONLY);
 	int16_t buf[BLOCK_SAMPLES];
 	int last_hook = -1;
@@ -112,6 +154,7 @@ static int cmd_monitor(void)
 
 	if (fd < 0) {
 		perror("open " FXS_DEV);
+		fxs_release_lock(lfd);
 		return 1;
 	}
 
@@ -170,11 +213,15 @@ static int cmd_monitor(void)
 	}
 
 	close(fd);
+	fxs_release_lock(lfd);
 	return 0;
 }
 
 static int cmd_loopback(void)
 {
+	int lfd = fxs_acquire_lock();
+	if (lfd < 0)
+		return 1;
 	int fd = open(FXS_DEV, O_RDWR);
 	int16_t tx[80], rx[80];
 	int on = 1, off = 0;
@@ -182,6 +229,7 @@ static int cmd_loopback(void)
 
 	if (fd < 0) {
 		perror("open " FXS_DEV);
+		fxs_release_lock(lfd);
 		return 1;
 	}
 
@@ -209,6 +257,7 @@ static int cmd_loopback(void)
 	on = 1; /* FXS_ST_STANDBY */
 	ioctl(fd, FXS_IOC_SET_STATE, &on);
 	close(fd);
+	fxs_release_lock(lfd);
 
 	printf("ZSI hardware loopback: %d / %d samples matched (%s)\n",
 	       matched, total, (total > 0 && matched == total) ? "PASS 100%" : "FAIL");
@@ -217,12 +266,16 @@ static int cmd_loopback(void)
 
 static int cmd_echo(void)
 {
+	int lfd = fxs_acquire_lock();
+	if (lfd < 0)
+		return 1;
 	int fd = open(FXS_DEV, O_RDWR);
 	int16_t buf[80];
 	int st = 2, off = 0; /* ACTIVE, tone off */
 
 	if (fd < 0) {
 		perror("open " FXS_DEV);
+		fxs_release_lock(lfd);
 		return 1;
 	}
 
@@ -241,6 +294,7 @@ static int cmd_echo(void)
 	st = 1; /* STANDBY */
 	ioctl(fd, FXS_IOC_SET_STATE, &st);
 	close(fd);
+	fxs_release_lock(lfd);
 	return 0;
 }
 
@@ -300,9 +354,15 @@ static int cmd_tcp(int port, const char *bind_addr)
 		}
 		setsockopt(cli, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
 
+		int lfd = fxs_acquire_lock();
+		if (lfd < 0) {
+			close(cli);
+			continue;
+		}
 		fxs = open(FXS_DEV, O_RDWR | O_NONBLOCK);
 		if (fxs < 0) {
 			perror("open " FXS_DEV);
+			fxs_release_lock(lfd);
 			close(cli);
 			continue;
 		}
@@ -395,6 +455,7 @@ drop:
 		st = 1; /* STANDBY */
 		ioctl(fxs, FXS_IOC_SET_STATE, &st);
 		close(fxs);
+		fxs_release_lock(lfd);
 		close(cli);
 	}
 

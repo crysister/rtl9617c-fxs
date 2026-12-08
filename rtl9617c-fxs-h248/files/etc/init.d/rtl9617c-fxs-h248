@@ -53,7 +53,28 @@ ensure_runtime_dir() {
 		rm -f "$RUN_DIR"
 	fi
 	mkdir -p "$RUN_DIR"
-	chmod 0750 "$RUN_DIR"
+	chmod 0700 "$RUN_DIR"
+}
+
+resolve_netdev() {
+	local iface="$1"
+	local dev=""
+	[ -n "$iface" ] || return 1
+	network_flush_cache
+	network_get_device dev "$iface" 2>/dev/null || dev=""
+	if [ -z "$dev" ]; then
+		case "$iface" in
+			*[!A-Za-z0-9._:-]*) return 1 ;;
+			*)
+				[ -d "/sys/class/net/$iface" ] && dev="$iface"
+				;;
+		esac
+	fi
+	case "$dev" in
+		""|*[!A-Za-z0-9._:-]*) return 1 ;;
+	esac
+	echo "$dev"
+	return 0
 }
 
 resolve_local_ip() {
@@ -148,11 +169,12 @@ start_service() {
 		return 1
 	fi
 
-	local resolved_ip
+	local resolved_ip resolved_dev=""
 	resolved_ip="$(resolve_local_ip "$iface" "$local_ip")" || {
 		logger -t rtl9617c-fxs-h248 "Waiting for voice IP on interface '$iface' (hotplug will retry)"
 		return 0
 	}
+	resolved_dev="$(resolve_netdev "$iface" 2>/dev/null || true)"
 
 	is_valid_port "$local_port" || local_port='2944'
 	is_valid_port "$mgc_port" || mgc_port='2944'
@@ -205,6 +227,7 @@ start_service() {
 	procd_open_instance
 	procd_set_param command "$BIN"
 	procd_append_param command -L "$resolved_ip" -P "$local_port"
+	[ -n "$resolved_dev" ] && procd_append_param command -i "$resolved_dev"
 	procd_append_param command -M "$mgc_ip" -p "$mgc_port"
 	[ -n "$backup_mgc_ip" ] && procd_append_param command -B "$backup_mgc_ip" -b "$backup_mgc_port"
 	[ -n "$mid" ] && procd_append_param command -I "$mid"

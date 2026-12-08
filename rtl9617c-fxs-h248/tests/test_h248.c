@@ -280,6 +280,58 @@ static void test_megaco_parse_and_format(void)
 	CHECK(!megaco_valid_ipv4("999.1.1.1"));
 	CHECK(!megaco_valid_ipv4("10.0.0.1;rm -rf /"));
 	CHECK(!megaco_valid_ipv4(""));
+
+	/* 10. Regression tests: SignalList SL=1{...}, overlong quoted param before caller ID,
+	 *     deeply nested recursion DoS guard, multi-transaction header, keepalive & multi-reply */
+	const char *sl_ring =
+		"!/2 [10.0.0.4]:2944 T=600{C=5{MF=USER0010100{SG{SL=1{andisp{dcli=\"13912345678\"},al/ri}}}}}";
+	CHECK(megaco_parse(sl_ring, strlen(sl_ring), &m) == 0);
+	CHECK(m.cmds[0].has_signals && !m.cmds[0].signals_empty);
+	CHECK((m.cmds[0].signals_mask & MEGACO_SIG_RING) != 0);
+	CHECK(strcmp(m.cmds[0].caller_id, "13912345678") == 0);
+
+	const char *long_quote =
+		"!/2 [10.0.0.4]:2944 T=601{C=5{MF=USER0010100{SG{andisp{meta=\"1234567890123456789012345678901234567890\",dcli=\"13800138000\"}}}}}";
+	CHECK(megaco_parse(long_quote, strlen(long_quote), &m) == 0);
+	CHECK((m.cmds[0].signals_mask & MEGACO_SIG_RING) != 0);
+	CHECK(strcmp(m.cmds[0].caller_id, "13800138000") == 0);
+
+	/* Deeply nested M{M{...}} and SL{SL{...}} must terminate boundedly without stack overflow */
+	char deep_buf[2048];
+	size_t dp = (size_t)snprintf(deep_buf, sizeof(deep_buf),
+				     "!/2 [10.0.0.4]:2944 T=602{C=5{MF=RTP/0{");
+	for (int i = 0; i < 120; i++)
+		dp += (size_t)snprintf(deep_buf + dp, sizeof(deep_buf) - dp, "M{");
+	for (int i = 0; i < 120; i++)
+		dp += (size_t)snprintf(deep_buf + dp, sizeof(deep_buf) - dp, "}");
+	dp += (size_t)snprintf(deep_buf + dp, sizeof(deep_buf) - dp, "}}}");
+	CHECK(megaco_parse(deep_buf, dp, &m) == 0);
+
+	/* Multiple transactions sharing one MEGACO header must NOT overwrite each other */
+	const char *multi_tx =
+		"!/2 [10.0.0.4]:2944 P=1{C=-{SC=ROOT}} T=200{C=-{MF=USER0010100{E=7{al/of}}}} K{1}";
+	struct megaco_msg txs[MEGACO_MAX_MSGS];
+	size_t ntx = megaco_parse_all(multi_tx, strlen(multi_tx), txs, MEGACO_MAX_MSGS);
+	CHECK(ntx == 2);
+	CHECK(txs[0].tx_type == MEGACO_TX_REPLY && txs[0].tx_id == 1 && txs[0].num_cmds == 1);
+	CHECK(txs[0].cmds[0].type == MEGACO_CMD_SERVICE_CHANGE);
+	CHECK(txs[1].tx_type == MEGACO_TX_REQUEST && txs[1].tx_id == 200 && txs[1].num_cmds == 1);
+	CHECK(txs[1].cmds[0].type == MEGACO_CMD_MODIFY && (txs[1].cmds[0].events_mask & MEGACO_EVT_AL_OF));
+	CHECK(txs[1].has_ack && txs[1].ack_tx_id == 1);
+
+	/* Lightweight keepalive (AV=ROOT) & multi-command Modify reply */
+	n = megaco_fmt_keepalive(buf, sizeof(buf), 2, "<10.0.0.1>:2944", 77);
+	CHECK(n > 0 && strstr(buf, "AV=ROOT{}") != NULL && strstr(buf, "901") == NULL);
+
+	struct megaco_cmd mf2[2];
+	memset(mf2, 0, sizeof(mf2));
+	mf2[0].type = MEGACO_CMD_MODIFY;
+	snprintf(mf2[0].term, sizeof(mf2[0].term), "USER0010100");
+	mf2[1].type = MEGACO_CMD_MODIFY;
+	snprintf(mf2[1].term, sizeof(mf2[1].term), "RTP/0");
+	n = megaco_fmt_reply_cmds(buf, sizeof(buf), 2, "<10.0.0.1>:2944", 88,
+				  MEGACO_CTX_SPECIFIC, 5, mf2, 2);
+	CHECK(n > 0 && strstr(buf, "P=88{C=5{MF=USER0010100,MF=RTP/0}}") != NULL);
 }
 
 int main(void)

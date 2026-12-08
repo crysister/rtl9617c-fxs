@@ -235,6 +235,13 @@ return view.extend({
 		var inpV90Remote = E('input', { type: 'text', value: v90Cfg.remote_ip || '192.168.1.251' });
 		var inpV90Dns = E('input', { type: 'text', value: v90Cfg.dns_ip || '192.168.1.1' });
 		var inpV90Port = E('input', { type: 'number', min: '0', max: '65535', value: v90Cfg.http_port || '8056' });
+		var curHttpBind = v90Cfg.http_bind || '127.0.0.1';
+		var selV90Bind = E('select', {}, [
+			E('option', { value: '127.0.0.1' }, _('Loopback Only (127.0.0.1 — Secure Default)')),
+			E('option', { value: '0.0.0.0' }, _('All Interfaces / LAN (0.0.0.0 — Trusted LAN Only)'))
+		]);
+		if (curHttpBind !== '127.0.0.1' && curHttpBind !== '0.0.0.0')
+			selV90Bind.appendChild(E('option', { value: curHttpBind }, curHttpBind));
 		var chkV90Fw = E('input', { type: 'checkbox', checked: v90Cfg.auto_firewall !== '0' ? 'checked' : null });
 		var chkV90Rec = E('input', { type: 'checkbox', checked: v90Cfg.record !== '0' ? 'checked' : null });
 
@@ -242,10 +249,12 @@ return view.extend({
 		selV90Mode.value = v90Cfg.modem_mode || 'v92';
 		selV90Law.value = v90Cfg.law || 'ulaw';
 		selV90Ac.value = v90Cfg.ac_profile || '600r';
+		selV90Bind.value = curHttpBind;
 
 		/* V90D live monitor widgets */
 		var v90StatusPill = E('span', { class: 'fx-pill' }, '-');
 		var v90LiveText = E('div', { class: 'fx-desc' }, '-');
+		var v90MonHint = E('div', { class: 'fx-desc fx-hidden' }, '');
 		var scopeCanvas = E('canvas', { class: 'fx-scope', width: '640', height: '100' });
 		var btnAudioToggle = E('button', { type: 'button', class: 'fx-btn good' }, '🔊 ' + _('Start Live Audio Monitor'));
 		var selAudioMode = E('select', {}, [
@@ -258,9 +267,22 @@ return view.extend({
 		var btnRefreshRec = E('button', { type: 'button', class: 'fx-btn' }, '🔄 ' + _('Play Latest Recording'));
 		var logPre = E('pre', { class: 'fx-log' }, _('Click Refresh to load dial-up logs...'));
 
+		var activeHttpBind = curHttpBind;
+
+		function isLoopbackPage() {
+			var h = window.location.hostname || '';
+			return (h === '127.0.0.1' || h === 'localhost' || h === '[::1]');
+		}
+
+		function isMonReachableFromBrowser() {
+			return (activeHttpBind !== '127.0.0.1' || isLoopbackPage());
+		}
+
 		function getMonBase() {
 			var p = parseInt(inpV90Port.value, 10) || 8056;
-			return 'http://' + window.location.hostname + ':' + p;
+			var host = (activeHttpBind && activeHttpBind !== '0.0.0.0' && activeHttpBind !== '127.0.0.1')
+				? activeHttpBind : window.location.hostname;
+			return 'http://' + host + ':' + p;
 		}
 
 		function drawScope() {
@@ -300,6 +322,10 @@ return view.extend({
 		}
 
 		function startLiveAudio() {
+			if (!isMonReachableFromBrowser()) {
+				ui.addNotification(null, E('p', _('Live audio monitor is bound to 127.0.0.1 for security. Switch "Monitor Bind Address" below to LAN (0.0.0.0) or use SSH port forwarding.')), 'warning');
+				return;
+			}
 			if (window.location.protocol === 'https:') {
 				ui.addNotification(null, E('p', _('Browsers block HTTP audio streams inside HTTPS pages. Click "Open Standalone Monitor" to listen in a new tab.')), 'warning');
 				return;
@@ -383,6 +409,10 @@ return view.extend({
 			if (audioState.running) { stopLiveAudio(); startLiveAudio(); }
 		});
 		btnRefreshRec.addEventListener('click', function() {
+			if (!isMonReachableFromBrowser()) {
+				ui.addNotification(null, E('p', _('Live audio monitor is bound to 127.0.0.1 for security. Switch "Monitor Bind Address" below to LAN (0.0.0.0) or use SSH port forwarding.')), 'warning');
+				return;
+			}
 			recPlayer.src = getMonBase() + '/last.wav?t=' + Date.now();
 			recPlayer.play().catch(function() {});
 		});
@@ -622,6 +652,7 @@ return view.extend({
 				v90StatusPill
 			]),
 			v90LiveText,
+			v90MonHint,
 			scopeCanvas,
 			E('div', { class: 'fx-actions' }, [
 				btnAudioToggle,
@@ -640,8 +671,8 @@ return view.extend({
 			E('div', { class: 'fx-form-grid' }, [
 				E('label', { class: 'fx-check' }, [chkV90En, _('Enable 56k Dial-Up Server')]),
 				E('label', { class: 'fx-check' }, [chkV90Qc, _('V.92 Quick Connect')]),
-				E('label', { class: 'fx-check' }, [chkV90Fw, _('Auto-Allow ppp+ in LAN Firewall')]),
-				E('label', { class: 'fx-check' }, [chkV90Rec, _('Save Last Call Recording (/tmp/last_call.raw)')]),
+				E('label', { class: 'fx-check' }, [chkV90Fw, _('Auto-Allow ppp-fxs0 in LAN Firewall')]),
+				E('label', { class: 'fx-check' }, [chkV90Rec, _('Save Last Call Recording (/var/run/rtl9617c-fxs/last_call.raw)')]),
 				E('div', { class: 'fx-field' }, [E('label', {}, _('Dial Tone Region')), selV90Dial]),
 				E('div', { class: 'fx-field' }, [E('label', {}, _('Maximum Modulation')), selV90Mode]),
 				E('div', { class: 'fx-field' }, [E('label', {}, _('G.711 Codec Law')), selV90Law]),
@@ -650,7 +681,8 @@ return view.extend({
 				E('div', { class: 'fx-field' }, [E('label', {}, _('Router PPP IP (Local)')), inpV90Local]),
 				E('div', { class: 'fx-field' }, [E('label', {}, _('Client PPP IP (Remote)')), inpV90Remote]),
 				E('div', { class: 'fx-field' }, [E('label', {}, _('MS-DNS IP Pushed to Client')), inpV90Dns]),
-				E('div', { class: 'fx-field' }, [E('label', {}, _('Live Audio Monitor HTTP Port (0=off)')), inpV90Port])
+				E('div', { class: 'fx-field' }, [E('label', {}, _('Live Audio Monitor HTTP Port (0=off)')), inpV90Port]),
+				E('div', { class: 'fx-field' }, [E('label', {}, _('Monitor Bind Address')), selV90Bind])
 			]),
 			E('div', { class: 'fx-actions' }, [
 				E('button', {
@@ -671,6 +703,7 @@ return view.extend({
 						uci.set('rtl9617c_fxs_v90d', s, 'remote_ip', inpV90Remote.value || '192.168.1.251');
 						uci.set('rtl9617c_fxs_v90d', s, 'dns_ip', inpV90Dns.value || '192.168.1.1');
 						uci.set('rtl9617c_fxs_v90d', s, 'http_port', inpV90Port.value || '8056');
+						uci.set('rtl9617c_fxs_v90d', s, 'http_bind', selV90Bind.value || '127.0.0.1');
 						uci.set('rtl9617c_fxs_v90d', s, 'auto_firewall', chkV90Fw.checked ? '1' : '0');
 						uci.set('rtl9617c_fxs_v90d', s, 'record', chkV90Rec.checked ? '1' : '0');
 
@@ -839,11 +872,28 @@ return view.extend({
 					v90StatusPill.className = 'fx-pill';
 					v90StatusPill.textContent = _('STOPPED');
 					v90LiveText.textContent = _('Service is stopped. Enable it below to answer incoming 56k dial-up calls.');
+					v90MonHint.className = 'fx-desc fx-hidden';
+					v90MonHint.textContent = '';
+					linkStandalone.className = 'fx-btn fx-hidden';
+					btnAudioToggle.disabled = true;
+					btnRefreshRec.disabled = true;
 				} else {
 					var lv = v.live || {};
 					var ppp = v.ppp || {};
 					var port = (v.config && v.config.http_port) ? v.config.http_port : '8056';
-					linkStandalone.href = 'http://' + window.location.hostname + ':' + port + '/';
+					activeHttpBind = (v.config && v.config.http_bind) ? v.config.http_bind : '127.0.0.1';
+					var reachable = (parseInt(port, 10) > 0 && isMonReachableFromBrowser());
+					linkStandalone.href = reachable ? (getMonBase() + '/') : '#';
+					linkStandalone.className = reachable ? 'fx-btn' : 'fx-btn fx-hidden';
+					btnAudioToggle.disabled = !reachable;
+					btnRefreshRec.disabled = !reachable;
+					if (parseInt(port, 10) > 0 && !isMonReachableFromBrowser()) {
+						v90MonHint.className = 'fx-desc';
+						v90MonHint.textContent = _('Monitor HTTP is bound to 127.0.0.1 (secure default). To listen from this LAN browser, set "Monitor Bind Address" below to LAN (0.0.0.0), or run: ssh -L ') + port + ':127.0.0.1:' + port + ' root@' + window.location.hostname;
+					} else {
+						v90MonHint.className = 'fx-desc fx-hidden';
+						v90MonHint.textContent = '';
+					}
 
 					if (lv.state === 'connected') {
 						kpiModem.textContent = (lv.tx_bps || 0) + '/' + (lv.rx_bps || 0);
