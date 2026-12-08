@@ -17,8 +17,8 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Install gettext
-        run: sudo apt-get update -qq && sudo apt-get install -y -qq gettext
+      - name: Install build deps for host ucode & gettext
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq cmake libjson-c-dev gettext
 
       - name: Run H.248 C11 unit tests (ASan + UBSan) and strict host compile
         run: make -C rtl9617c-fxs-h248/tests check
@@ -33,7 +33,30 @@ jobs:
           gcc -std=gnu11 -O2 -Wall -Wextra -Werror \
             rtl9617c-fxs/tools/fxs-bridge.c -lm -o "$tmpdir/fxs-bridge"
 
-      - name: Validate shell scripts, JS, JSON, PO translations, and CSS
+      - name: Build pinned host ucode and compile-check rpcd ucode backend
+        run: |
+          set -euo pipefail
+          tmpdir=$(mktemp -d)
+          trap 'rm -rf "$tmpdir"' EXIT
+          UCODE_SHA="dcfb42fce160eba72cb351875cf3380d6c00270e"
+          git init -q "$tmpdir/ucode"
+          git -C "$tmpdir/ucode" fetch --depth=1 https://github.com/ucode-lang/ucode.git "$UCODE_SHA"
+          git -C "$tmpdir/ucode" checkout -q FETCH_HEAD
+          cmake -S "$tmpdir/ucode" -B "$tmpdir/build" \
+            -DFS_SUPPORT=ON -DMATH_SUPPORT=ON \
+            -DDEBUG_SUPPORT=OFF -DIO_SUPPORT=OFF -DNETADDR_SUPPORT=OFF \
+            -DFFI_SUPPORT=OFF -DUBUS_SUPPORT=OFF -DUCI_SUPPORT=OFF \
+            -DRTNL_SUPPORT=OFF -DNL80211_SUPPORT=OFF -DRESOLV_SUPPORT=OFF \
+            -DSTRUCT_SUPPORT=OFF -DULOOP_SUPPORT=OFF -DLOG_SUPPORT=OFF \
+            -DSOCKET_SUPPORT=OFF -DSERIAL_SUPPORT=OFF -DZLIB_SUPPORT=OFF \
+            -DDIGEST_SUPPORT=OFF -DDIGEST_SUPPORT_EXTENDED=OFF
+          cmake --build "$tmpdir/build" -j"$(nproc)"
+          mkdir -p "$tmpdir/stubs"
+          printf 'export function cursor() { return null; }\n' > "$tmpdir/stubs/uci.uc"
+          "$tmpdir/build/ucode" -L "$tmpdir/build/*.so" -L "$tmpdir/stubs/*.uc" \
+            -c -o "$tmpdir/uc.out" rtl9617c-fxs/files/usr/share/rpcd/ucode/luci.rtl9617c-fxs
+
+      - name: Validate shell scripts, JS, JSON, PO parity, and CSS
         run: |
           set -euo pipefail
           for s in \
@@ -45,19 +68,98 @@ jobs:
           node --check luci-app-rtl9617c-fxs/htdocs/luci-static/resources/view/rtl9617c-fxs/dashboard.js
           msgfmt -c -o /dev/null luci-app-rtl9617c-fxs/po/zh_Hans/rtl9617c-fxs.po
           python3 - <<'PY'
-          import glob, json, re, sys
+          import glob, json, re
+
           for path in glob.glob("**/*.json", recursive=True):
               with open(path, encoding="utf-8") as f:
                   json.load(f)
-          js = open("luci-app-rtl9617c-fxs/htdocs/luci-static/resources/view/rtl9617c-fxs/dashboard.js", encoding="utf-8").read()
-          po = open("luci-app-rtl9617c-fxs/po/zh_Hans/rtl9617c-fxs.po", encoding="utf-8").read()
-          js_keys = set(re.findall(r"_\('([^']+)'\)", js))
-          po_keys = set(re.findall(r'^msgid "((?:[^"\\]|\\.)+)"', po, re.M))
-          po_keys = {k.replace('\\"', '"') for k in po_keys}
-          missing = sorted(js_keys - po_keys)
-          assert not missing, f"Missing zh_Hans PO keys: {missing}"
+
+          def unescape(s):
+              out, i, n = [], 0, len(s)
+              while i < n:
+                  if s[i] == '\\' and i + 1 < n:
+                      c = s[i + 1]
+                      if c == 'u' and i + 5 < n:
+                          out.append(chr(int(s[i + 2:i + 6], 16)))
+                          i += 6
+                          continue
+                      out.append({'n': '\n', 't': '\t', 'r': '\r', '"': '"', "'": "'", '\\': '\\'}.get(c, c))
+                      i += 2
+                  else:
+                      out.append(s[i])
+                      i += 1
+              return ''.join(out)
+
+          str_re = re.compile(r"(?<![A-Za-z0-9_$])_\(\s*('(?:\\.|[^'\\])*'|\"(?:\\.|[^\"\\])*\")")
+          js_keys = set()
+          for path in glob.glob("luci-app-rtl9617c-fxs/htdocs/**/*.js", recursive=True):
+              txt = open(path, encoding="utf-8").read()
+              for m in str_re.finditer(txt):
+                  js_keys.add(unescape(m.group(1)[1:-1]))
+
+          menu_titles = set()
+          for mp in glob.glob("luci-app-rtl9617c-fxs/**/menu.d/*.json", recursive=True):
+              menu_data = json.load(open(mp, encoding="utf-8"))
+              for v in menu_data.values():
+                  if isinstance(v, dict) and "title" in v:
+                      menu_titles.add(v["title"])
+
+          entries, dups, empty, fuzzy = {}, [], [], []
+          cur_id = cur_str = mode = None
+          cur_fuzzy = False
+          pending_fuzzy = False
+          for raw in open("luci-app-rtl9617c-fxs/po/zh_Hans/rtl9617c-fxs.po", encoding="utf-8"):
+              line = raw.strip()
+              if line.startswith('#,'):
+                  if 'fuzzy' in [tok.strip() for tok in line[2:].split(',')]:
+                      pending_fuzzy = True
+                  continue
+              if not line or line.startswith('#~'):
+                  pending_fuzzy = False
+                  continue
+              if line.startswith('#'):
+                  continue
+              if line.startswith('msgid '):
+                  if cur_id is not None and cur_id != "":
+                      if cur_id in entries:
+                          dups.append(cur_id)
+                      entries[cur_id] = cur_str
+                      if cur_str == "":
+                          empty.append(cur_id)
+                      if cur_fuzzy:
+                          fuzzy.append(cur_id)
+                  cur_id = unescape(line[6:].strip()[1:-1])
+                  cur_str = ""
+                  cur_fuzzy = pending_fuzzy
+                  pending_fuzzy = False
+                  mode = 'id'
+              elif line.startswith('msgstr '):
+                  cur_str = unescape(line[7:].strip()[1:-1])
+                  mode = 'str'
+              elif line.startswith('"'):
+                  val = unescape(line[1:-1])
+                  if mode == 'id':
+                      cur_id += val
+                  elif mode == 'str':
+                      cur_str += val
+          if cur_id is not None and cur_id != "":
+              if cur_id in entries:
+                  dups.append(cur_id)
+              entries[cur_id] = cur_str
+              if cur_str == "":
+                  empty.append(cur_id)
+              if cur_fuzzy:
+                  fuzzy.append(cur_id)
+
+          missing = sorted(k for k in (js_keys | menu_titles) if k not in entries)
+          assert not missing, f"Missing zh_Hans PO keys/menu titles: {missing}"
+          assert not dups, f"Duplicate PO msgids: {dups}"
+          assert not empty, f"Empty PO msgstrs: {empty}"
+          assert not fuzzy, f"Fuzzy PO entries: {fuzzy}"
+
           css = open("luci-app-rtl9617c-fxs/htdocs/luci-static/resources/rtl9617c-fxs/fxs.css", encoding="utf-8").read()
           assert css.count("{") == css.count("}"), "Unbalanced braces in fxs.css"
           assert 'not([data-argon-mode="light"])' not in css, "Regressed dark-mode selector in fxs.css"
-          print(f"FXS JS keys={len(js_keys)}, PO keys={len(po_keys)}, missing=0")
+          assert 'html[data-vt-look-theme]:not([data-darkmode="false"])' in css, "Missing Vantage guard in fxs.css"
+          print(f"FXS static checks: PASS ({len(js_keys)} JS keys + {len(menu_titles)} menu titles, {len(entries)} PO entries, 0 missing/dups/empty/fuzzy)")
           PY

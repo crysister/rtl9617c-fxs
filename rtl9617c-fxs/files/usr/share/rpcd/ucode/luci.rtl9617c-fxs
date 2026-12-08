@@ -76,7 +76,7 @@ function is_local_bind_addr(addr) {
 	if (!res.ok || !length(res.output))
 		return false;
 	for (let line in split(res.output, /\n/)) {
-		let m = match(line, /\binet6?\s+([^\/\s]+)/);
+		let m = match(line, /\binet6?\s+([^\/[:space:]]+)/);
 		if (m && m[1] === addr)
 			return true;
 	}
@@ -86,14 +86,14 @@ function is_local_bind_addr(addr) {
 function get_v90d_live_json(port, bind_addr) {
 	if (!port || port <= 0)
 		return null;
-	let host = '127.0.0.1';
+	let host = (bind_addr === '::') ? '::1' : '127.0.0.1';
 	if (bind_addr && bind_addr !== '0.0.0.0' && bind_addr !== '::') {
 		if (!match(bind_addr, /^[0-9a-fA-F:.]+$/) || !is_local_bind_addr(bind_addr))
 			return null;
 		host = bind_addr;
 	}
 	let url_host = (index(host, ':') >= 0) ? `[${host}]` : host;
-	let res = run_cmd(`wget -q -T 1 -O - http://${url_host}:${port}/status.json 2>/dev/null`);
+	let res = run_cmd(`wget -q -T 1 -O - 'http://${url_host}:${port}/status.json' 2>/dev/null`);
 	if (!res.ok || !length(res.output))
 		return null;
 	try {
