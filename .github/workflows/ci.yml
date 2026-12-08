@@ -5,6 +5,9 @@ on:
     branches: [main]
   pull_request:
 
+permissions:
+  contents: read
+
 jobs:
   checks:
     runs-on: ubuntu-latest
@@ -17,6 +20,9 @@ jobs:
 
       - name: Run H.248 C11 unit tests (ASan + UBSan) and strict host compile
         run: make -C rtl9617c-fxs-h248/tests check
+
+      - name: Run V.90 HTTP monitor CORS/DNS-rebinding security tests (ASan + UBSan)
+        run: make -C rtl9617c-fxs-v90d/tests check
 
       - name: Strict host compile of fxs-bridge
         run: |

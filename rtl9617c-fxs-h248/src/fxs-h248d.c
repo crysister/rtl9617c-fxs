@@ -454,8 +454,10 @@ static ssize_t fxs_read_frame(int fd, int16_t *pcm, struct h248_state *st)
 static void drain_rtp_socket(int sock)
 {
 	uint8_t tmp[512];
-	while (recv(sock, tmp, sizeof(tmp), MSG_DONTWAIT) > 0)
-		;
+	for (unsigned int i = 0; i < 128; i++) {
+		if (recv(sock, tmp, sizeof(tmp), MSG_DONTWAIT) <= 0)
+			break;
+	}
 }
 
 static void *audio_thread_main(void *arg)
@@ -595,8 +597,11 @@ static void *audio_thread_main(void *arg)
 			rtp_seq++;
 			rtp_ts += PCM_FRAME_SAMPLES;
 
-			/* Active RTP RX: drain socket with strict peer IP/port & RFC 3550 validation */
-			for (;;) {
+			/* Active RTP RX: bounded per-tick drain with strict peer IP/port & RFC 3550 validation */
+			uint64_t bad_src_batch = 0;
+			uint64_t rx_batch = 0;
+			uint64_t drop_batch = 0;
+			for (unsigned int pkts = 0; pkts < 64; pkts++) {
 				uint8_t rbuf[512];
 				struct sockaddr_in from;
 				socklen_t flen = sizeof(from);
@@ -608,9 +613,7 @@ static void *audio_thread_main(void *arg)
 				/* Strict peer IP check; port check with optional symmetric-NAT learning */
 				if (from.sin_addr.s_addr != peer.sin_addr.s_addr ||
 				    (!st->opt.symmetric_rtp && from.sin_port != peer.sin_port)) {
-					pthread_mutex_lock(&st->audio_lock);
-					st->rtp_bad_src++;
-					pthread_mutex_unlock(&st->audio_lock);
+					bad_src_batch++;
 					continue;
 				}
 
@@ -663,17 +666,20 @@ static void *audio_thread_main(void *arg)
 						/* Bounded latency: drop oldest frame on overflow */
 						jb_tail = (jb_tail + 1) % JBUF_SLOTS;
 						jb_count--;
-						pthread_mutex_lock(&st->audio_lock);
-						st->rtp_drops++;
-						pthread_mutex_unlock(&st->audio_lock);
+						drop_batch++;
 					}
 					g711_decode_buf(rx_c, rbuf + hdr + off_b,
 							jbuf[jb_head].pcm, PCM_FRAME_SAMPLES);
 					jb_head = (jb_head + 1) % JBUF_SLOTS;
 					jb_count++;
 				}
+				rx_batch++;
+			}
+			if (bad_src_batch || rx_batch || drop_batch) {
 				pthread_mutex_lock(&st->audio_lock);
-				st->rtp_rx++;
+				st->rtp_bad_src += bad_src_batch;
+				st->rtp_rx += rx_batch;
+				st->rtp_drops += drop_batch;
 				pthread_mutex_unlock(&st->audio_lock);
 			}
 
@@ -832,6 +838,15 @@ static int send_mgc(struct h248_state *st, const char *msg, size_t len,
 	LOGW("UDP send to %s:%u failed: %s",
 	     dip, (unsigned)ntohs(dst.sin_port), strerror(errno));
 	return -1;
+}
+
+static bool is_active_mgc(const struct h248_state *st, const struct sockaddr_in *from)
+{
+	char ip[INET_ADDRSTRLEN];
+	if (!inet_ntop(AF_INET, &from->sin_addr, ip, sizeof(ip)))
+		return false;
+	return ntohs(from->sin_port) == st->active_mgc_port &&
+	       strcmp(ip, st->active_mgc_ip) == 0;
 }
 
 static bool is_allowed_mgc(const struct h248_state *st, const struct sockaddr_in *from)
@@ -1108,6 +1123,14 @@ static void apply_signals(struct h248_state *st, const struct megaco_cmd *c)
 	}
 }
 
+static bool validate_handoff_ip(const struct h248_state *st, const char *ip)
+{
+	struct in_addr addr;
+	if (!ip || !ip[0] || inet_pton(AF_INET, ip, &addr) != 1)
+		return false;
+	return is_valid_rtp_peer_ip(st, &addr);
+}
+
 static void handle_request(struct h248_state *st, const struct megaco_msg *msg,
 			   const struct sockaddr_in *from)
 {
@@ -1125,108 +1148,121 @@ static void handle_request(struct h248_state *st, const struct megaco_msg *msg,
 
 	char reply[1024];
 	int rlen = -1;
+	struct megaco_reply_entry entries[MEGACO_MAX_CMDS * 2];
+	size_t nentries = 0;
+	bool add_cid_assigned = false;
+	uint32_t add_cid = 0;
+	bool trigger_rereg = false;
 
-	/* Inspect command group (common case: 1 command, or Add with physical + ephemeral) */
-	bool has_add = false;
-	bool has_sub = false;
-	const struct megaco_cmd *add_phys = NULL;
-	const struct megaco_cmd *add_eph = NULL;
-	const struct megaco_cmd *sub_first = NULL;
-	const struct megaco_cmd *sub_second = NULL;
-
+	/*
+	 * Execute every command in transaction order so mixed-command and
+	 * multi-context transactions (e.g. C=1{S=*}, C=-{MF=USER{E=2{al/of}}}
+	 * or C=${A=USER,A=$}, C=-{MF=...}) apply all actions and reply under
+	 * their exact RFC 3525 Context IDs.
+	 */
 	for (size_t i = 0; i < msg->num_cmds; i++) {
 		const struct megaco_cmd *c = &msg->cmds[i];
+
 		if (c->type == MEGACO_CMD_ADD) {
-			has_add = true;
-			if (strcmp(c->term, "$") == 0 ||
-			    strncasecmp(c->term, st->opt.rtp_prefix, strlen(st->opt.rtp_prefix)) == 0)
-				add_eph = c;
-			else
-				add_phys = c;
+			uint32_t cid;
+			if (c->ctx_kind == MEGACO_CTX_SPECIFIC && c->ctx_id > 0) {
+				cid = c->ctx_id;
+			} else if (add_cid_assigned) {
+				cid = add_cid;
+			} else if (c->ctx_kind == MEGACO_CTX_CHOOSE || st->ctx_id == 0) {
+				cid = st->next_ctx_id++;
+				if (st->next_ctx_id > 999999)
+					st->next_ctx_id = 1;
+			} else {
+				cid = st->ctx_id;
+			}
+			if (!add_cid_assigned) {
+				add_cid_assigned = true;
+				add_cid = cid;
+				st->ctx_id = cid;
+				st->calls_total++;
+			}
+
+			bool is_eph = (strcmp(c->term, "$") == 0 ||
+				       strncasecmp(c->term, st->opt.rtp_prefix,
+						   strlen(st->opt.rtp_prefix)) == 0);
+			enum g711_codec chosen = st->opt.codec;
+			if (is_eph) {
+				if (strcmp(c->term, "$") == 0)
+					snprintf(st->rtp_term, sizeof(st->rtp_term),
+						 "%s0", st->opt.rtp_prefix);
+				else
+					snprintf(st->rtp_term, sizeof(st->rtp_term),
+						 "%s", c->term);
+
+				if (c->has_remote_sdp) {
+					if (st->opt.codec == G711_PCMA && c->remote_sdp.has_pcma)
+						chosen = G711_PCMA;
+					else if (st->opt.codec == G711_PCMU && c->remote_sdp.has_pcmu)
+						chosen = G711_PCMU;
+					else
+						chosen = c->remote_sdp.preferred;
+				}
+			}
+
+			apply_armed_events(st, c);
+			apply_signals(st, c);
+
+			if (nentries < (sizeof(entries) / sizeof(entries[0]))) {
+				struct megaco_reply_entry *e = &entries[nentries++];
+				memset(e, 0, sizeof(*e));
+				e->ctx_kind = MEGACO_CTX_SPECIFIC;
+				e->ctx_id = cid;
+				e->type = MEGACO_CMD_ADD;
+				snprintf(e->term, sizeof(e->term), "%s",
+					 is_eph ? st->rtp_term : c->term);
+				if (is_eph) {
+					e->has_local_sdp = true;
+					snprintf(e->sdp_ip, sizeof(e->sdp_ip), "%s", st->opt.local_ip);
+					e->sdp_port = st->opt.rtp_port;
+					e->sdp_codec = chosen;
+				}
+			}
+
+			if (is_eph && c->has_remote_sdp && c->remote_sdp.port > 0) {
+				if (st->hook_off)
+					st->call = CALL_ACTIVE;
+				media_set_rtp_peer(st, c->remote_sdp.ip,
+						   c->remote_sdp.port, chosen);
+			}
+			LOGI("Context Add C=%u term=%s (tid=%u)",
+			     cid, is_eph ? st->rtp_term : c->term, msg->tx_id);
 		} else if (c->type == MEGACO_CMD_SUBTRACT) {
-			has_sub = true;
-			if (!sub_first)
-				sub_first = c;
-			else if (!sub_second)
-				sub_second = c;
-		}
-	}
-
-	if (has_add) {
-		const struct megaco_cmd *ref = add_phys ? add_phys : add_eph;
-		uint32_t cid = st->ctx_id;
-		if (ref->ctx_kind == MEGACO_CTX_SPECIFIC && ref->ctx_id > 0) {
-			cid = ref->ctx_id;
-		} else if (ref->ctx_kind == MEGACO_CTX_CHOOSE || cid == 0) {
-			cid = st->next_ctx_id++;
-			if (st->next_ctx_id > 999999)
-				st->next_ctx_id = 1;
-		}
-		st->ctx_id = cid;
-		st->calls_total++;
-
-		if (add_eph) {
-			if (strcmp(add_eph->term, "$") == 0)
-				snprintf(st->rtp_term, sizeof(st->rtp_term), "%s0", st->opt.rtp_prefix);
-			else
-				snprintf(st->rtp_term, sizeof(st->rtp_term), "%s", add_eph->term);
-		}
-
-		/* Pick codec: honor configured codec if peer offers it, else peer preferred */
-		enum g711_codec chosen = st->opt.codec;
-		if (add_eph && add_eph->has_remote_sdp) {
-			if (st->opt.codec == G711_PCMA && add_eph->remote_sdp.has_pcma)
-				chosen = G711_PCMA;
-			else if (st->opt.codec == G711_PCMU && add_eph->remote_sdp.has_pcmu)
-				chosen = G711_PCMU;
-			else
-				chosen = add_eph->remote_sdp.preferred;
-		}
-
-		for (size_t i = 0; i < msg->num_cmds; i++) {
-			apply_armed_events(st, &msg->cmds[i]);
-			apply_signals(st, &msg->cmds[i]);
-		}
-
-		rlen = megaco_fmt_reply_add(reply, sizeof(reply), st->active_ver, st->opt.mid,
-					    msg->tx_id, cid,
-					    add_phys ? add_phys->term : NULL,
-					    add_eph ? st->rtp_term : NULL,
-					    st->opt.local_ip, st->opt.rtp_port, chosen);
-
-		/* Inbound Add often already includes Remote SDP -> prepare/start RTP right away */
-		if (add_eph && add_eph->has_remote_sdp && add_eph->remote_sdp.port > 0) {
-			if (st->hook_off)
-				st->call = CALL_ACTIVE;
-			media_set_rtp_peer(st, add_eph->remote_sdp.ip,
-					   add_eph->remote_sdp.port, chosen);
-		}
-		LOGI("Context Add C=%u phys=%s rtp=%s (tid=%u)",
-		     cid, add_phys ? add_phys->term : "-",
-		     add_eph ? st->rtp_term : "-", msg->tx_id);
-	} else if (has_sub && sub_first) {
-		uint32_t cid = (sub_first->ctx_kind == MEGACO_CTX_SPECIFIC && sub_first->ctx_id > 0)
-				? sub_first->ctx_id : (st->ctx_id ? st->ctx_id : 1);
-		if (strcmp(sub_first->term, "*") == 0) {
-			rlen = megaco_fmt_reply_subtract(reply, sizeof(reply), st->active_ver,
-							 st->opt.mid, msg->tx_id, cid,
-							 st->opt.term_id,
-							 st->rtp_term[0] ? st->rtp_term : NULL);
+			uint32_t cid = (c->ctx_kind == MEGACO_CTX_SPECIFIC && c->ctx_id > 0)
+					? c->ctx_id : (st->ctx_id ? st->ctx_id : 1);
+			if (strcmp(c->term, "*") == 0) {
+				if (nentries < (sizeof(entries) / sizeof(entries[0]))) {
+					struct megaco_reply_entry *e = &entries[nentries++];
+					memset(e, 0, sizeof(*e));
+					e->ctx_kind = MEGACO_CTX_SPECIFIC;
+					e->ctx_id = cid;
+					e->type = MEGACO_CMD_SUBTRACT;
+					snprintf(e->term, sizeof(e->term), "%s", st->opt.term_id);
+				}
+				if (st->rtp_term[0] && nentries < (sizeof(entries) / sizeof(entries[0]))) {
+					struct megaco_reply_entry *e = &entries[nentries++];
+					memset(e, 0, sizeof(*e));
+					e->ctx_kind = MEGACO_CTX_SPECIFIC;
+					e->ctx_id = cid;
+					e->type = MEGACO_CMD_SUBTRACT;
+					snprintf(e->term, sizeof(e->term), "%s", st->rtp_term);
+				}
+			} else if (nentries < (sizeof(entries) / sizeof(entries[0]))) {
+				struct megaco_reply_entry *e = &entries[nentries++];
+				memset(e, 0, sizeof(*e));
+				e->ctx_kind = MEGACO_CTX_SPECIFIC;
+				e->ctx_id = cid;
+				e->type = MEGACO_CMD_SUBTRACT;
+				snprintf(e->term, sizeof(e->term), "%s", c->term);
+			}
+			LOGI("Context Subtract C=%u term=%s (tid=%u)", cid, c->term, msg->tx_id);
+			clear_call_state(st);
 		} else {
-			rlen = megaco_fmt_reply_subtract(reply, sizeof(reply), st->active_ver,
-							 st->opt.mid, msg->tx_id, cid,
-							 sub_first->term,
-							 sub_second ? sub_second->term : NULL);
-		}
-		LOGI("Context Subtract C=%u term=%s (tid=%u)", cid, sub_first->term, msg->tx_id);
-		clear_call_state(st);
-	} else if (msg->num_cmds > 0) {
-		/* Modify / AuditValue / ServiceChange (may contain multiple commands in one context) */
-		const struct megaco_cmd *first = &msg->cmds[0];
-		bool trigger_rereg = false;
-
-		for (size_t i = 0; i < msg->num_cmds; i++) {
-			const struct megaco_cmd *c = &msg->cmds[i];
 			apply_armed_events(st, c);
 			apply_signals(st, c);
 
@@ -1247,13 +1283,17 @@ static void handle_request(struct h248_state *st, const struct megaco_msg *msg,
 				    c->sc_handoff_ip[0] &&
 				    (strcasecmp(c->sc_method, "HO") == 0 ||
 				     strcasecmp(c->sc_method, "HandOff") == 0)) {
-					snprintf(st->active_mgc_ip, sizeof(st->active_mgc_ip),
-						 "%s", c->sc_handoff_ip);
-					if (c->sc_handoff_port > 0)
-						st->active_mgc_port = c->sc_handoff_port;
-					trigger_rereg = true;
-					LOGI("MGC HandOff accepted -> %s:%u (re-registering)",
-					     st->active_mgc_ip, (unsigned)st->active_mgc_port);
+					if (validate_handoff_ip(st, c->sc_handoff_ip)) {
+						snprintf(st->active_mgc_ip, sizeof(st->active_mgc_ip),
+							 "%s", c->sc_handoff_ip);
+						if (c->sc_handoff_port > 0)
+							st->active_mgc_port = c->sc_handoff_port;
+						trigger_rereg = true;
+						LOGI("MGC HandOff accepted -> %s:%u (re-registering)",
+						     st->active_mgc_ip, (unsigned)st->active_mgc_port);
+					} else {
+						LOGW("Rejected invalid MGC HandOff IP: %s", c->sc_handoff_ip);
+					}
 				} else if (strcasecmp(c->sc_method, "RS") == 0 ||
 					   strcasecmp(c->sc_method, "FO") == 0 ||
 					   strcasecmp(c->sc_method, "Restart") == 0 ||
@@ -1263,18 +1303,29 @@ static void handle_request(struct h248_state *st, const struct megaco_msg *msg,
 					     c->sc_method, c->term);
 				}
 			}
-		}
 
-		rlen = megaco_fmt_reply_cmds(reply, sizeof(reply), st->active_ver, st->opt.mid,
-					     msg->tx_id, first->ctx_kind, first->ctx_id,
-					     msg->cmds, msg->num_cmds);
-		if (trigger_rereg) {
-			st->reg = REG_UNREGISTERED;
-			st->ka_pending = false;
-			st->missed_ka = 0;
-			st->last_reg_tx_ms = 0;
-			st->status_dirty = true;
+			if (nentries < (sizeof(entries) / sizeof(entries[0]))) {
+				struct megaco_reply_entry *e = &entries[nentries++];
+				memset(e, 0, sizeof(*e));
+				e->ctx_kind = c->ctx_kind;
+				e->ctx_id = c->ctx_id;
+				e->type = c->type;
+				snprintf(e->term, sizeof(e->term), "%s", c->term);
+			}
 		}
+	}
+
+	if (nentries > 0) {
+		rlen = megaco_fmt_reply_entries(reply, sizeof(reply), st->active_ver,
+						st->opt.mid, msg->tx_id,
+						entries, nentries);
+	}
+	if (trigger_rereg) {
+		st->reg = REG_UNREGISTERED;
+		st->ka_pending = false;
+		st->missed_ka = 0;
+		st->last_reg_tx_ms = 0;
+		st->status_dirty = true;
 	}
 
 	if (rlen > 0) {
@@ -1283,7 +1334,8 @@ static void handle_request(struct h248_state *st, const struct megaco_msg *msg,
 	}
 }
 
-static void handle_reply(struct h248_state *st, const struct megaco_msg *msg)
+static void handle_reply(struct h248_state *st, const struct megaco_msg *msg,
+			 bool from_active)
 {
 	int64_t now = now_mono_ms();
 
@@ -1299,9 +1351,12 @@ static void handle_reply(struct h248_state *st, const struct megaco_msg *msg)
 			st->missed_ka = 0;
 			st->last_reg_tx_ms = 0;
 			st->status_dirty = true;
-		} else if (st->ka_pending && msg->tx_id == st->ka_tid &&
-			   msg->error_code == 501) {
-			/* MGC is reachable even if it does not implement MG-initiated AV=ROOT */
+		} else if (from_active && st->ka_pending && msg->tx_id == st->ka_tid) {
+			/*
+			 * RFC 3525 s7.2.5 defines AuditValue as MGC->MG; any non-500/510/430
+			 * reply (e.g. ER=400/401/442/501) for our keepalive tid proves the
+			 * active MGC is reachable and prevents spurious re-registration loops.
+			 */
 			st->ka_pending = false;
 			st->missed_ka = 0;
 			st->last_ka_ok_ms = now;
@@ -1316,16 +1371,20 @@ static void handle_reply(struct h248_state *st, const struct megaco_msg *msg)
 	for (size_t i = 0; i < msg->num_cmds; i++) {
 		const struct megaco_cmd *c = &msg->cmds[i];
 		if (st->opt.allow_handoff && c->sc_handoff_ip[0]) {
-			snprintf(st->active_mgc_ip, sizeof(st->active_mgc_ip),
-				 "%s", c->sc_handoff_ip);
-			if (c->sc_handoff_port > 0)
-				st->active_mgc_port = c->sc_handoff_port;
-			LOGI("MGC registration redirect -> %s:%u",
-			     st->active_mgc_ip, (unsigned)st->active_mgc_port);
+			if (validate_handoff_ip(st, c->sc_handoff_ip)) {
+				snprintf(st->active_mgc_ip, sizeof(st->active_mgc_ip),
+					 "%s", c->sc_handoff_ip);
+				if (c->sc_handoff_port > 0)
+					st->active_mgc_port = c->sc_handoff_port;
+				LOGI("MGC registration redirect -> %s:%u",
+				     st->active_mgc_ip, (unsigned)st->active_mgc_port);
+			} else {
+				LOGW("Rejected invalid MGC redirect IP: %s", c->sc_handoff_ip);
+			}
 		}
 	}
 
-	if (st->ka_pending && msg->tx_id == st->ka_tid) {
+	if (from_active && st->ka_pending && msg->tx_id == st->ka_tid) {
 		st->ka_pending = false;
 		st->missed_ka = 0;
 		st->last_ka_ok_ms = now;
@@ -1381,6 +1440,8 @@ static bool handle_udp_packet(struct h248_state *st, const char *buf, size_t len
 		     sip, (unsigned)ntohs(from->sin_port), len, buf);
 	}
 
+	bool from_active = is_active_mgc(st, from);
+
 	struct megaco_slice slices[MEGACO_MAX_MSGS];
 	size_t nmsgs = megaco_split_messages(buf, len, slices, MEGACO_MAX_MSGS);
 	for (size_t i = 0; i < nmsgs; i++) {
@@ -1392,13 +1453,15 @@ static bool handle_udp_packet(struct h248_state *st, const char *buf, size_t len
 		}
 		for (size_t j = 0; j < ntx; j++) {
 			if (txs[j].tx_type == MEGACO_TX_REQUEST) {
-				/* Any valid request from active MGC confirms liveness */
-				st->last_ka_ok_ms = now;
-				st->ka_pending = false;
-				st->missed_ka = 0;
+				/* Only packets from the currently active MGC confirm active liveness */
+				if (from_active) {
+					st->last_ka_ok_ms = now;
+					st->ka_pending = false;
+					st->missed_ka = 0;
+				}
 				handle_request(st, &txs[j], from);
 			} else if (txs[j].tx_type == MEGACO_TX_REPLY) {
-				handle_reply(st, &txs[j]);
+				handle_reply(st, &txs[j], from_active);
 			}
 			/* PN (Pending) and K (Ack) require no response */
 		}
@@ -1523,22 +1586,38 @@ static void tick_registration(struct h248_state *st, int64_t now)
 		if (st->last_reg_tx_ms == 0 || (now - st->last_reg_tx_ms) >= 10000) {
 			if (st->last_reg_tx_ms > 0) {
 				st->missed_reg++;
-				if (st->opt.backup_mgc_ip[0] && st->missed_reg >= 3) {
-					st->missed_reg = 0;
-					st->using_backup = !st->using_backup;
-					if (st->using_backup) {
-						snprintf(st->active_mgc_ip, sizeof(st->active_mgc_ip),
-							 "%s", st->opt.backup_mgc_ip);
-						st->active_mgc_port = st->opt.backup_mgc_port;
-					} else {
+				if (st->missed_reg >= 3) {
+					bool on_handoff = (strcmp(st->active_mgc_ip, st->opt.mgc_ip) != 0 ||
+							   st->active_mgc_port != st->opt.mgc_port) &&
+							  (!st->opt.backup_mgc_ip[0] ||
+							   strcmp(st->active_mgc_ip, st->opt.backup_mgc_ip) != 0 ||
+							   st->active_mgc_port != st->opt.backup_mgc_port);
+					if (st->opt.backup_mgc_ip[0]) {
+						st->missed_reg = 0;
+						st->using_backup = on_handoff ? true : !st->using_backup;
+						if (st->using_backup) {
+							snprintf(st->active_mgc_ip, sizeof(st->active_mgc_ip),
+								 "%s", st->opt.backup_mgc_ip);
+							st->active_mgc_port = st->opt.backup_mgc_port;
+						} else {
+							snprintf(st->active_mgc_ip, sizeof(st->active_mgc_ip),
+								 "%s", st->opt.mgc_ip);
+							st->active_mgc_port = st->opt.mgc_port;
+						}
+						st->status_dirty = true;
+						LOGW("MGC registration timeout -> switching to %s MGC %s:%u",
+						     st->using_backup ? "backup" : "primary",
+						     st->active_mgc_ip, (unsigned)st->active_mgc_port);
+					} else if (on_handoff) {
+						st->missed_reg = 0;
+						st->using_backup = false;
 						snprintf(st->active_mgc_ip, sizeof(st->active_mgc_ip),
 							 "%s", st->opt.mgc_ip);
 						st->active_mgc_port = st->opt.mgc_port;
+						st->status_dirty = true;
+						LOGW("HandOff MGC unreachable -> falling back to primary MGC %s:%u",
+						     st->active_mgc_ip, (unsigned)st->active_mgc_port);
 					}
-					st->status_dirty = true;
-					LOGW("MGC registration timeout -> switching to %s MGC %s:%u",
-					     st->using_backup ? "backup" : "primary",
-					     st->active_mgc_ip, (unsigned)st->active_mgc_port);
 				}
 			}
 			send_register_root(st);
@@ -1873,6 +1952,7 @@ int main(int argc, char **argv)
 	     st.opt.codec == G711_PCMU ? "PCMU" : "PCMA");
 
 	int64_t last_status_ms = now_mono_ms();
+	int64_t next_hook_ms = last_status_ms + 20;
 	enum reg_state prev_reg = st.reg;
 	enum call_state prev_call = st.call;
 	write_status_json(&st);
@@ -1881,22 +1961,35 @@ int main(int argc, char **argv)
 		int64_t now = now_mono_ms();
 		tick_registration(&st, now);
 
+		int poll_ms = (int)(next_hook_ms - now);
+		if (poll_ms < 0)
+			poll_ms = 0;
+		else if (poll_ms > 20)
+			poll_ms = 20;
+
 		struct pollfd pfd = { .fd = st.mgc_sock, .events = POLLIN };
-		int pr = poll(&pfd, 1, 20);
+		int pr = poll(&pfd, 1, poll_ms);
 		if (pr > 0 && (pfd.revents & POLLIN)) {
-			char buf[UDP_BUF_SIZE];
-			struct sockaddr_in from;
-			socklen_t flen = sizeof(from);
-			ssize_t n = recvfrom(st.mgc_sock, buf, sizeof(buf) - 1, 0,
-					     (struct sockaddr *)&from, &flen);
-			if (n > 0) {
+			/* Bounded non-blocking drain prevents UDP flood from starving hook timer */
+			for (unsigned int i = 0; i < 16; i++) {
+				char buf[UDP_BUF_SIZE];
+				struct sockaddr_in from;
+				socklen_t flen = sizeof(from);
+				ssize_t n = recvfrom(st.mgc_sock, buf, sizeof(buf) - 1,
+						     MSG_DONTWAIT,
+						     (struct sockaddr *)&from, &flen);
+				if (n <= 0)
+					break;
 				buf[n] = '\0';
 				(void)handle_udp_packet(&st, buf, (size_t)n, &from);
 			}
 		}
 
 		now = now_mono_ms();
-		poll_hook_and_digits(&st, now);
+		if (now >= next_hook_ms) {
+			poll_hook_and_digits(&st, now);
+			next_hook_ms = now + 20;
+		}
 
 		bool state_changed = (st.reg != prev_reg || st.call != prev_call);
 		if (state_changed ||

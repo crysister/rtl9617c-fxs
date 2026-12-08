@@ -10,7 +10,9 @@
  *   GET /last.wav     - Converts latest V90DLIN1 recording into playable WAV
  *   GET /status.json  - Live JSON modem & PPP telemetry
  */
+#ifndef _GNU_SOURCE
 #define _GNU_SOURCE
+#endif
 #include "mon_http.h"
 #include "v90modem.h"
 
@@ -307,39 +309,165 @@ static void json_escape(char *dst, size_t dst_sz, const char *src)
 	dst[o] = '\0';
 }
 
+static int parse_authority(const char *s, char *host_out, size_t host_cap,
+			   int *has_port_out, uint16_t *port_out)
+{
+	if (!s || !s[0] || !host_out || host_cap < 2)
+		return -1;
+	*has_port_out = 0;
+	*port_out = 0;
+
+	const char *rest = NULL;
+	if (s[0] == '[') {
+		const char *rb = strchr(s, ']');
+		if (!rb || rb == s + 1)
+			return -1;
+		size_t inner_len = (size_t)(rb - (s + 1));
+		char inner[64];
+		if (inner_len == 0 || inner_len >= sizeof(inner))
+			return -1;
+		memcpy(inner, s + 1, inner_len);
+		inner[inner_len] = '\0';
+		struct in6_addr in6;
+		if (inet_pton(AF_INET6, inner, &in6) != 1)
+			return -1;
+		size_t full_len = inner_len + 2;
+		if (full_len >= host_cap)
+			return -1;
+		memcpy(host_out, s, full_len);
+		host_out[full_len] = '\0';
+		rest = rb + 1;
+	} else {
+		const char *colon = strchr(s, ':');
+		size_t hlen = colon ? (size_t)(colon - s) : strlen(s);
+		if (hlen == 0 || hlen >= host_cap)
+			return -1;
+		if (s[0] == '.' || s[0] == '-' || s[hlen - 1] == '.' || s[hlen - 1] == '-')
+			return -1;
+		for (size_t i = 0; i < hlen; i++) {
+			unsigned char c = (unsigned char)s[i];
+			int ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+				 (c >= '0' && c <= '9') || c == '.' || c == '-';
+			if (!ok)
+				return -1;
+			if (c == '.' && i > 0 && s[i - 1] == '.')
+				return -1;
+		}
+		memcpy(host_out, s, hlen);
+		host_out[hlen] = '\0';
+		rest = colon ? colon : (s + hlen);
+	}
+
+	if (*rest == '\0')
+		return 0;
+	if (*rest != ':')
+		return -1;
+	rest++;
+	if (*rest == '\0')
+		return -1;
+
+	unsigned long pval = 0;
+	size_t digits = 0;
+	while (*rest) {
+		if (*rest < '0' || *rest > '9' || digits >= 5)
+			return -1;
+		pval = pval * 10ul + (unsigned long)(*rest - '0');
+		digits++;
+		rest++;
+	}
+	if (pval == 0 || pval > 65535ul)
+		return -1;
+	*has_port_out = 1;
+	*port_out = (uint16_t)pval;
+	return 0;
+}
+
+static int is_allowed_host(const char *host, const char *local_ip)
+{
+	if (!host || !host[0])
+		return 0;
+	if (local_ip && local_ip[0] && strcasecmp(host, local_ip) == 0)
+		return 1;
+	if (strcasecmp(host, "localhost") == 0 ||
+	    strcmp(host, "127.0.0.1") == 0 ||
+	    strcmp(host, "[::1]") == 0)
+		return 1;
+
+	char hn[128];
+	if (gethostname(hn, sizeof(hn)) == 0) {
+		hn[sizeof(hn) - 1] = '\0';
+		if (hn[0] && strcasecmp(hn, "localhost") != 0) {
+			if (strcasecmp(host, hn) == 0)
+				return 1;
+			char fqdn[160];
+			if (snprintf(fqdn, sizeof(fqdn), "%s.lan", hn) < (int)sizeof(fqdn) &&
+			    strcasecmp(host, fqdn) == 0)
+				return 1;
+			if (snprintf(fqdn, sizeof(fqdn), "%s.local", hn) < (int)sizeof(fqdn) &&
+			    strcasecmp(host, fqdn) == 0)
+				return 1;
+		}
+	}
+	return 0;
+}
+
 /*
- * Allow CORS ONLY when the browser's Origin header matches the exact same host
- * as the HTTP Host header (e.g. LuCI on http://<router> fetching from
- * http://<router>:8056). Never emit wildcard '*', blocking cross-site websites.
+ * Validate HTTP Host against local interface IP / localhost / router hostname
+ * (mitigating DNS rebinding against /stream.pcm and /last.wav) and emit a
+ * canonicalized same-host Access-Control-Allow-Origin header only when Origin
+ * parses strictly and matches Host. Never emits wildcard '*'.
  */
-static void extract_same_host_cors(const char *req, char *out, size_t out_sz)
+int fxs_mon_validate_request_cors(const char *req, const char *local_ip,
+				  uint16_t local_port, char *cors_out,
+				  size_t cors_sz)
 {
 	char host_val[128] = "", origin_val[160] = "";
+	int host_count = 0, origin_count = 0, origin_bad = 0;
 	const char *p = req;
 
-	out[0] = '\0';
-	while (p && *p) {
+	if (cors_out && cors_sz > 0)
+		cors_out[0] = '\0';
+	if (!req)
+		return -1;
+
+	/* Skip request line */
+	const char *first_eol = strstr(p, "\r\n");
+	if (!first_eol)
+		return -1;
+	p = first_eol + 2;
+
+	while (*p) {
 		const char *eol = strstr(p, "\r\n");
 		size_t llen = eol ? (size_t)(eol - p) : strlen(p);
 		if (llen == 0)
 			break;
-		if (llen > 5 && strncasecmp(p, "Host:", 5) == 0 && !host_val[0]) {
+		if (llen > 5 && strncasecmp(p, "Host:", 5) == 0) {
 			const char *v = p + 5;
 			size_t vl = llen - 5;
+			host_count++;
+			if (host_count > 1)
+				return -1;
 			while (vl > 0 && (*v == ' ' || *v == '\t')) { v++; vl--; }
 			while (vl > 0 && (v[vl - 1] == ' ' || v[vl - 1] == '\t')) vl--;
-			if (vl > 0 && vl < sizeof(host_val)) {
-				memcpy(host_val, v, vl);
-				host_val[vl] = '\0';
-			}
-		} else if (llen > 7 && strncasecmp(p, "Origin:", 7) == 0 && !origin_val[0]) {
+			if (vl == 0 || vl >= sizeof(host_val))
+				return -1;
+			memcpy(host_val, v, vl);
+			host_val[vl] = '\0';
+		} else if (llen > 7 && strncasecmp(p, "Origin:", 7) == 0) {
 			const char *v = p + 7;
 			size_t vl = llen - 7;
-			while (vl > 0 && (*v == ' ' || *v == '\t')) { v++; vl--; }
-			while (vl > 0 && (v[vl - 1] == ' ' || v[vl - 1] == '\t')) vl--;
-			if (vl > 0 && vl < sizeof(origin_val)) {
-				memcpy(origin_val, v, vl);
-				origin_val[vl] = '\0';
+			origin_count++;
+			if (origin_count > 1) {
+				origin_bad = 1;
+			} else {
+				while (vl > 0 && (*v == ' ' || *v == '\t')) { v++; vl--; }
+				while (vl > 0 && (v[vl - 1] == ' ' || v[vl - 1] == '\t')) vl--;
+				if (vl == 0 || vl >= sizeof(origin_val)) {
+					origin_bad = 1;
+				} else {
+					memcpy(origin_val, v, vl);
+					origin_val[vl] = '\0';
+				}
 			}
 		}
 		if (!eol)
@@ -347,53 +475,53 @@ static void extract_same_host_cors(const char *req, char *out, size_t out_sz)
 		p = eol + 2;
 	}
 
-	if (!host_val[0] || !origin_val[0])
-		return;
-	if (strncmp(origin_val, "http://", 7) != 0)
-		return;
+	if (host_count != 1)
+		return -1;
 
-	/* Reject any control chars, whitespace, path, or userinfo in Origin */
-	for (const char *c = origin_val + 7; *c; c++) {
-		unsigned char uc = (unsigned char)*c;
-		if (uc <= 0x20 || uc >= 0x7f || *c == '/' || *c == '@' || *c == '?' || *c == '#')
-			return;
+	char host_buf[128];
+	int host_has_port = 0;
+	uint16_t host_port = 0;
+	if (parse_authority(host_val, host_buf, sizeof(host_buf),
+			    &host_has_port, &host_port) != 0)
+		return -1;
+	if (host_has_port && local_port != 0 && host_port != local_port)
+		return -1;
+	if (!is_allowed_host(host_buf, local_ip))
+		return -1;
+
+	if (origin_count == 1 && !origin_bad && cors_out && cors_sz > 0) {
+		const char *scheme = NULL;
+		const char *auth = NULL;
+		if (strncmp(origin_val, "http://", 7) == 0) {
+			scheme = "http";
+			auth = origin_val + 7;
+		} else if (strncmp(origin_val, "https://", 8) == 0) {
+			scheme = "https";
+			auth = origin_val + 8;
+		}
+		if (scheme && auth) {
+			char orig_host[128];
+			int orig_has_port = 0;
+			uint16_t orig_port = 0;
+			if (parse_authority(auth, orig_host, sizeof(orig_host),
+					    &orig_has_port, &orig_port) == 0 &&
+			    strcasecmp(orig_host, host_buf) == 0) {
+				int n;
+				if (orig_has_port) {
+					n = snprintf(cors_out, cors_sz,
+						     "Access-Control-Allow-Origin: %s://%s:%u\r\nVary: Origin\r\n",
+						     scheme, orig_host, (unsigned)orig_port);
+				} else {
+					n = snprintf(cors_out, cors_sz,
+						     "Access-Control-Allow-Origin: %s://%s\r\nVary: Origin\r\n",
+						     scheme, orig_host);
+				}
+				if (n <= 0 || (size_t)n >= cors_sz)
+					cors_out[0] = '\0';
+			}
+		}
 	}
-
-	/* Strip port from Host and Origin host parts (handles IPv4/hostname and [IPv6]) */
-	const char *oh = origin_val + 7;
-	size_t oh_len = strlen(oh);
-	if (oh[0] == '[') {
-		const char *rb = strchr(oh, ']');
-		if (!rb)
-			return;
-		oh_len = (size_t)(rb - oh + 1);
-	} else {
-		const char *colon = strchr(oh, ':');
-		if (colon)
-			oh_len = (size_t)(colon - oh);
-	}
-
-	const char *hh = host_val;
-	size_t hh_len = strlen(hh);
-	if (hh[0] == '[') {
-		const char *rb = strchr(hh, ']');
-		if (!rb)
-			return;
-		hh_len = (size_t)(rb - hh + 1);
-	} else {
-		const char *colon = strchr(hh, ':');
-		if (colon)
-			hh_len = (size_t)(colon - hh);
-	}
-
-	if (oh_len == 0 || oh_len != hh_len || strncasecmp(oh, hh, oh_len) != 0)
-		return;
-
-	int n = snprintf(out, out_sz,
-			 "Access-Control-Allow-Origin: %s\r\nVary: Origin\r\n",
-			 origin_val);
-	if (n <= 0 || (size_t)n >= out_sz)
-		out[0] = '\0';
+	return 0;
 }
 
 static void handle_status_json(int fd, const char *cors_hdr)
@@ -614,15 +742,31 @@ static void *client_thread(void *arg)
 	struct mon_client_slot *slot = (struct mon_client_slot *)arg;
 	int fd = slot->fd;
 
-	char req[1024];
+	char req[4096];
 	struct timeval tv = { .tv_sec = MON_SOCK_TIMEOUT_SEC, .tv_usec = 0 };
 	setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
 	setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
 
-	ssize_t n = recv(fd, req, sizeof(req) - 1, 0);
-	if (n <= 0)
+	size_t total = 0;
+	int hdr_complete = 0;
+	while (total < sizeof(req) - 1) {
+		ssize_t n = recv(fd, req + total, sizeof(req) - 1 - total, 0);
+		if (n <= 0)
+			break;
+		total += (size_t)n;
+		req[total] = '\0';
+		if (strstr(req, "\r\n\r\n") != NULL) {
+			hdr_complete = 1;
+			break;
+		}
+	}
+	if (total == 0)
 		goto done;
-	req[n] = '\0';
+	if (!hdr_complete) {
+		const char *too_big = "HTTP/1.1 431 Request Header Fields Too Large\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+		send_all(fd, too_big, strlen(too_big));
+		goto done;
+	}
 
 	char method[16] = "", path[256] = "";
 	if (sscanf(req, "%15s %255s", method, path) != 2 || strcmp(method, "GET") != 0) {
@@ -631,8 +775,22 @@ static void *client_thread(void *arg)
 		goto done;
 	}
 
+	char local_ip[INET_ADDRSTRLEN] = "";
+	uint16_t local_port = 0;
+	struct sockaddr_in lsa;
+	socklen_t lsa_len = sizeof(lsa);
+	if (getsockname(fd, (struct sockaddr *)&lsa, &lsa_len) == 0 && lsa.sin_family == AF_INET) {
+		inet_ntop(AF_INET, &lsa.sin_addr, local_ip, sizeof(local_ip));
+		local_port = ntohs(lsa.sin_port);
+	}
+
 	char cors_hdr[224];
-	extract_same_host_cors(req, cors_hdr, sizeof(cors_hdr));
+	if (fxs_mon_validate_request_cors(req, local_ip, local_port,
+					  cors_hdr, sizeof(cors_hdr)) != 0) {
+		const char *forb = "HTTP/1.1 403 Forbidden\r\nContent-Length: 9\r\nConnection: close\r\n\r\nForbidden";
+		send_all(fd, forb, strlen(forb));
+		goto done;
+	}
 
 	int mode_m1 = (strstr(path, "mode=m2") == NULL);
 
@@ -694,7 +852,7 @@ static void *server_thread(void *arg)
 {
 	(void)arg;
 	while (__atomic_load_n(&g_running, __ATOMIC_ACQUIRE)) {
-		int cfd = accept(g_srv_fd, NULL, NULL);
+		int cfd = accept4(g_srv_fd, NULL, NULL, SOCK_CLOEXEC);
 		if (cfd < 0) {
 			if (errno == EINTR)
 				continue;

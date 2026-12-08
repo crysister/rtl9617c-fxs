@@ -35,4 +35,10 @@ void fxs_mon_set_data_mute(int muted);
 /* Update live status JSON snapshot */
 void fxs_mon_set_status(const struct fxs_mon_status *st);
 
+/* Validate HTTP Host (DNS-rebinding defense) and build safe same-host CORS header.
+ * Returns 0 if Host is allowed, -1 if request should be rejected (403 Forbidden). */
+int fxs_mon_validate_request_cors(const char *req, const char *local_ip,
+				  uint16_t local_port, char *cors_out,
+				  size_t cors_sz);
+
 #endif /* FXS_MON_HTTP_H */

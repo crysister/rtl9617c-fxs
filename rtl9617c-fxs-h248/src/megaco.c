@@ -1218,6 +1218,84 @@ int megaco_fmt_reply_cmds(char *buf, size_t cap, int ver, const char *mid,
 	return (int)pos;
 }
 
+static void fmt_ctx_str(char ctx_s[16], enum megaco_ctx_kind ctx_kind, uint32_t ctx_id)
+{
+	if (ctx_kind == MEGACO_CTX_SPECIFIC && ctx_id > 0)
+		snprintf(ctx_s, 16, "%u", ctx_id);
+	else if (ctx_kind == MEGACO_CTX_ALL)
+		snprintf(ctx_s, 16, "*");
+	else
+		snprintf(ctx_s, 16, "-");
+}
+
+int megaco_fmt_reply_entries(char *buf, size_t cap, int ver, const char *mid,
+			     uint32_t tid, const struct megaco_reply_entry *entries,
+			     size_t num_entries)
+{
+	if (!entries || num_entries == 0)
+		return -1;
+
+	int off = snprintf(buf, cap, "!/%d %s\nP=%u{", ver, mid, tid);
+	if (off <= 0 || (size_t)off >= cap)
+		return -1;
+	size_t pos = (size_t)off;
+
+	bool ctx_open = false;
+	enum megaco_ctx_kind cur_kind = MEGACO_CTX_NULL;
+	uint32_t cur_id = 0;
+
+	for (size_t i = 0; i < num_entries; i++) {
+		const struct megaco_reply_entry *e = &entries[i];
+		bool same_ctx = ctx_open &&
+				e->ctx_kind == cur_kind &&
+				(e->ctx_kind != MEGACO_CTX_SPECIFIC || e->ctx_id == cur_id);
+
+		if (!same_ctx) {
+			char ctx_s[16];
+			fmt_ctx_str(ctx_s, e->ctx_kind, e->ctx_id);
+			int r = snprintf(buf + pos, cap - pos, "%sC=%s{",
+					 ctx_open ? "}," : "", ctx_s);
+			if (r <= 0 || (size_t)r >= cap - pos)
+				return -1;
+			pos += (size_t)r;
+			ctx_open = true;
+			cur_kind = e->ctx_kind;
+			cur_id = e->ctx_id;
+		} else {
+			int r = snprintf(buf + pos, cap - pos, ",");
+			if (r <= 0 || (size_t)r >= cap - pos)
+				return -1;
+			pos += (size_t)r;
+		}
+
+		int r;
+		if (e->has_local_sdp) {
+			int pt = (e->sdp_codec == G711_PCMU) ? 0 : 8;
+			r = snprintf(buf + pos, cap - pos,
+				     "%s=%s{M{L{\r\n"
+				     "v=0\r\n"
+				     "c=IN IP4 %s\r\n"
+				     "m=audio %u RTP/AVP %d\r\n"
+				     "a=ptime:20\r\n"
+				     "}}}",
+				     cmd_type_to_tok(e->type), e->term,
+				     e->sdp_ip, (unsigned)e->sdp_port, pt);
+		} else {
+			r = snprintf(buf + pos, cap - pos, "%s=%s",
+				     cmd_type_to_tok(e->type), e->term);
+		}
+		if (r <= 0 || (size_t)r >= cap - pos)
+			return -1;
+		pos += (size_t)r;
+	}
+
+	int tail = snprintf(buf + pos, cap - pos, "}}\n");
+	if (tail <= 0 || (size_t)tail >= cap - pos)
+		return -1;
+	pos += (size_t)tail;
+	return (int)pos;
+}
+
 int megaco_fmt_reply_add(char *buf, size_t cap, int ver, const char *mid,
 			 uint32_t tid, uint32_t ctx_id, const char *phys_term,
 			 const char *rtp_term, const char *local_ip, uint16_t rtp_port,

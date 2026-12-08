@@ -163,6 +163,22 @@ int megaco_fmt_reply_cmds(char *buf, size_t cap, int ver, const char *mid,
 			  uint32_t tid, enum megaco_ctx_kind ctx_kind, uint32_t ctx_id,
 			  const struct megaco_cmd *cmds, size_t num_cmds);
 
+/* Per-command reply descriptor for RFC 3525 multi-context / mixed-command transactions */
+struct megaco_reply_entry {
+	enum megaco_ctx_kind ctx_kind;
+	uint32_t             ctx_id;
+	enum megaco_cmd_type type;
+	char                 term[MEGACO_TERM_MAX];
+	bool                 has_local_sdp;
+	char                 sdp_ip[MEGACO_IP_MAX];
+	uint16_t             sdp_port;
+	enum g711_codec      sdp_codec;
+};
+
+int megaco_fmt_reply_entries(char *buf, size_t cap, int ver, const char *mid,
+			     uint32_t tid, const struct megaco_reply_entry *entries,
+			     size_t num_entries);
+
 int megaco_fmt_reply_add(char *buf, size_t cap, int ver, const char *mid,
 			 uint32_t tid, uint32_t ctx_id, const char *phys_term,
 			 const char *rtp_term, const char *local_ip, uint16_t rtp_port,

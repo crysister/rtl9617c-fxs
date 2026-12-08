@@ -332,6 +332,44 @@ static void test_megaco_parse_and_format(void)
 	n = megaco_fmt_reply_cmds(buf, sizeof(buf), 2, "<10.0.0.1>:2944", 88,
 				  MEGACO_CTX_SPECIFIC, 5, mf2, 2);
 	CHECK(n > 0 && strstr(buf, "P=88{C=5{MF=USER0010100,MF=RTP/0}}") != NULL);
+
+	/* 11. Multi-context & mixed Subtract+Modify / Add+Modify replies */
+	struct megaco_reply_entry mixed[3];
+	memset(mixed, 0, sizeof(mixed));
+	mixed[0].ctx_kind = MEGACO_CTX_SPECIFIC;
+	mixed[0].ctx_id = 1;
+	mixed[0].type = MEGACO_CMD_SUBTRACT;
+	snprintf(mixed[0].term, sizeof(mixed[0].term), "USER0010100");
+	mixed[1].ctx_kind = MEGACO_CTX_SPECIFIC;
+	mixed[1].ctx_id = 1;
+	mixed[1].type = MEGACO_CMD_SUBTRACT;
+	snprintf(mixed[1].term, sizeof(mixed[1].term), "RTP/0");
+	mixed[2].ctx_kind = MEGACO_CTX_NULL;
+	mixed[2].type = MEGACO_CMD_MODIFY;
+	snprintf(mixed[2].term, sizeof(mixed[2].term), "USER0010100");
+	n = megaco_fmt_reply_entries(buf, sizeof(buf), 2, "<10.0.0.1>:2944", 99, mixed, 3);
+	CHECK(n > 0 && strstr(buf, "P=99{C=1{S=USER0010100,S=RTP/0},C=-{MF=USER0010100}}") != NULL);
+
+	struct megaco_reply_entry add_mf[3];
+	memset(add_mf, 0, sizeof(add_mf));
+	add_mf[0].ctx_kind = MEGACO_CTX_SPECIFIC;
+	add_mf[0].ctx_id = 7;
+	add_mf[0].type = MEGACO_CMD_ADD;
+	snprintf(add_mf[0].term, sizeof(add_mf[0].term), "USER0010100");
+	add_mf[1].ctx_kind = MEGACO_CTX_SPECIFIC;
+	add_mf[1].ctx_id = 7;
+	add_mf[1].type = MEGACO_CMD_ADD;
+	snprintf(add_mf[1].term, sizeof(add_mf[1].term), "RTP/0");
+	add_mf[1].has_local_sdp = true;
+	snprintf(add_mf[1].sdp_ip, sizeof(add_mf[1].sdp_ip), "10.0.0.1");
+	add_mf[1].sdp_port = 50000;
+	add_mf[1].sdp_codec = G711_PCMA;
+	add_mf[2].ctx_kind = MEGACO_CTX_NULL;
+	add_mf[2].type = MEGACO_CMD_MODIFY;
+	snprintf(add_mf[2].term, sizeof(add_mf[2].term), "USER0010100");
+	n = megaco_fmt_reply_entries(buf, sizeof(buf), 2, "<10.0.0.1>:2944", 100, add_mf, 3);
+	CHECK(n > 0 && strstr(buf, "P=100{C=7{A=USER0010100,A=RTP/0{M{L{\r\n") != NULL);
+	CHECK(strstr(buf, "}}},C=-{MF=USER0010100}}") != NULL);
 }
 
 int main(void)

@@ -1694,7 +1694,8 @@ static int fxs_cdev_open(struct inode *inode, struct file *filp)
 
 	spin_lock_irqsave(&fxs_dev_lock, flags);
 	fxs = fxs_active_dev;
-	if (!fxs || READ_ONCE(fxs->removed) || !kref_get_unless_zero(&fxs->kref))
+	if (!fxs || READ_ONCE(fxs->removed) || !READ_ONCE(fxs->ready) ||
+	    !kref_get_unless_zero(&fxs->kref))
 		fxs = NULL;
 	spin_unlock_irqrestore(&fxs_dev_lock, flags);
 	if (!fxs)
@@ -2574,6 +2575,17 @@ err_cdev:
 		if (fxs_active_dev == fxs)
 			fxs_active_dev = NULL;
 		spin_unlock_irqrestore(&fxs_dev_lock, dflags);
+
+		mutex_lock(&fxs->spi_lock);
+		WRITE_ONCE(fxs->removed, true);
+		mutex_unlock(&fxs->spi_lock);
+
+		spin_lock_irqsave(&fxs->pcm_lock, dflags);
+		WRITE_ONCE(fxs->removed, true);
+		spin_unlock_irqrestore(&fxs->pcm_lock, dflags);
+
+		wake_up_interruptible_all(&fxs->rx_wq);
+		wake_up_interruptible_all(&fxs->tx_wq);
 	}
 	if (fxs->cdev) {
 		cdev_del(fxs->cdev);
