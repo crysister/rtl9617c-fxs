@@ -44,6 +44,13 @@ var callGetLog = rpc.declare({
 	expect: {}
 });
 
+var callUciCommit = rpc.declare({
+	object: 'uci',
+	method: 'commit',
+	params: ['config'],
+	reject: true
+});
+
 return view.extend({
 	handleSaveApply: null,
 	handleSave: null,
@@ -59,6 +66,7 @@ return view.extend({
 
 	render: function(data) {
 		var st = data[0] || {};
+		var canWrite = L.hasViewPermission();
 		var activeTab = (st.h248 && st.h248.installed && st.h248.running) ? 'h248'
 			: ((st.v90d && st.v90d.installed && st.v90d.running) ? 'v90d' : 'hw');
 
@@ -66,7 +74,7 @@ return view.extend({
 			document.head.appendChild(E('link', {
 				id: 'rtlfxs-css',
 				rel: 'stylesheet',
-				href: L.resource('rtl9617c-fxs/fxs.css')
+				href: L.resource('rtl9617c-fxs/fxs.css') + '?v=20261208a'
 			}));
 		}
 
@@ -90,6 +98,7 @@ return view.extend({
 		var btnLoopback = E('button', {
 			type: 'button',
 			class: 'fx-btn primary',
+			disabled: canWrite ? null : 'disabled',
 			click: function() {
 				diagOut.className = 'fx-log';
 				diagOut.textContent = _('Running 1-second bit-exact hardware PCM loopback test...');
@@ -268,10 +277,16 @@ return view.extend({
 		var logPre = E('pre', { class: 'fx-log' }, _('Click Refresh to load dial-up logs...'));
 
 		var activeHttpBind = curHttpBind;
+		var activeHttpPort = parseInt(v90Cfg.http_port, 10) || 8056;
 
 		function isLoopbackPage() {
 			var h = window.location.hostname || '';
-			return (h === '127.0.0.1' || h === 'localhost' || h === '[::1]');
+			return (h === '127.0.0.1' || h === 'localhost' || h === '[::1]' || h === '::1');
+		}
+
+		function formatUrlHost(h) {
+			if (!h) return '';
+			return (h.indexOf(':') !== -1 && h.charAt(0) !== '[') ? ('[' + h + ']') : h;
 		}
 
 		function isMonReachableFromBrowser() {
@@ -279,10 +294,10 @@ return view.extend({
 		}
 
 		function getMonBase() {
-			var p = parseInt(inpV90Port.value, 10) || 8056;
+			var p = activeHttpPort || 8056;
 			var host = (activeHttpBind && activeHttpBind !== '0.0.0.0' && activeHttpBind !== '127.0.0.1')
 				? activeHttpBind : window.location.hostname;
-			return 'http://' + host + ':' + p;
+			return 'http://' + formatUrlHost(host) + ':' + p;
 		}
 
 		function drawScope() {
@@ -458,6 +473,7 @@ return view.extend({
 				E('button', {
 					type: 'button',
 					class: 'fx-btn primary',
+					disabled: canWrite ? null : 'disabled',
 					click: function() {
 						callSetHw(selHwAc.value, selHwHpf.value, selHwDial.value, selHwAuto.value, '', '', '').then(function(r) {
 							if (r && r.ok) ui.addNotification(null, E('p', _('FXS hardware parameters applied.')), 'info');
@@ -476,6 +492,7 @@ return view.extend({
 				E('button', {
 					type: 'button',
 					class: 'fx-btn',
+					disabled: canWrite ? null : 'disabled',
 					click: function() {
 						callSetHw('', '', '', '', '', '1', '').then(function() {
 							ui.addNotification(null, E('p', _('Ringing cadence started (stops automatically on off-hook).')), 'info');
@@ -486,6 +503,7 @@ return view.extend({
 				E('button', {
 					type: 'button',
 					class: 'fx-btn',
+					disabled: canWrite ? null : 'disabled',
 					click: function() {
 						callSetHw('', '', '', '', 'off', '0', '').then(function() {
 							return callStatus().then(updateUI);
@@ -496,6 +514,7 @@ return view.extend({
 				E('button', {
 					type: 'button',
 					class: 'fx-btn',
+					disabled: canWrite ? null : 'disabled',
 					click: function() {
 						callSetHw('', '', '', '', selTestTone.value, '', '').then(function() {
 							return callStatus().then(updateUI);
@@ -552,6 +571,7 @@ return view.extend({
 				E('button', {
 					type: 'button',
 					class: 'fx-btn primary',
+					disabled: canWrite ? null : 'disabled',
 					click: function() {
 						var mgc = (inpH248MgcIp.value || '').trim();
 						if (chkH248En.checked && !/^\d{1,3}(\.\d{1,3}){3}$/.test(mgc)) {
@@ -587,7 +607,7 @@ return view.extend({
 						uci.set('rtl9617c_h248', s, 'verbose', chkH248Verb.checked ? '1' : '0');
 
 						uci.save().then(function() {
-							return uci.apply();
+							return callUciCommit('rtl9617c_h248');
 						}).then(function() {
 							return callH248Control(chkH248En.checked ? 'restart' : 'stop');
 						}).then(function(res) {
@@ -605,6 +625,7 @@ return view.extend({
 				E('button', {
 					type: 'button',
 					class: 'fx-btn',
+					disabled: canWrite ? null : 'disabled',
 					click: function() {
 						callH248Control('restart').then(function(res) {
 							if (res && res.error)
@@ -616,8 +637,11 @@ return view.extend({
 				E('button', {
 					type: 'button',
 					class: 'fx-btn danger',
+					disabled: canWrite ? null : 'disabled',
 					click: function() {
-						callH248Control('stop').then(function() {
+						callH248Control('stop').then(function(res) {
+							if (res && res.error)
+								ui.addNotification(null, E('p', String(res.error)), 'error');
 							return callStatus().then(updateUI);
 						});
 					}
@@ -688,6 +712,7 @@ return view.extend({
 				E('button', {
 					type: 'button',
 					class: 'fx-btn primary',
+					disabled: canWrite ? null : 'disabled',
 					click: function() {
 						var s = 'main';
 						if (!uci.get('rtl9617c_fxs_v90d', s))
@@ -708,7 +733,7 @@ return view.extend({
 						uci.set('rtl9617c_fxs_v90d', s, 'record', chkV90Rec.checked ? '1' : '0');
 
 						uci.save().then(function() {
-							return uci.apply();
+							return callUciCommit('rtl9617c_fxs_v90d');
 						}).then(function() {
 							return callV90dControl(chkV90En.checked ? 'restart' : 'stop');
 						}).then(function(res) {
@@ -726,8 +751,11 @@ return view.extend({
 				E('button', {
 					type: 'button',
 					class: 'fx-btn',
+					disabled: canWrite ? null : 'disabled',
 					click: function() {
-						callV90dControl('restart').then(function() {
+						callV90dControl('restart').then(function(res) {
+							if (res && res.error)
+								ui.addNotification(null, E('p', String(res.error)), 'error');
 							return callStatus().then(updateUI);
 						});
 					}
@@ -735,9 +763,12 @@ return view.extend({
 				E('button', {
 					type: 'button',
 					class: 'fx-btn danger',
+					disabled: canWrite ? null : 'disabled',
 					click: function() {
 						stopLiveAudio();
-						callV90dControl('stop').then(function() {
+						callV90dControl('stop').then(function(res) {
+							if (res && res.error)
+								ui.addNotification(null, E('p', String(res.error)), 'error');
 							return callStatus().then(updateUI);
 						});
 					}
@@ -881,8 +912,9 @@ return view.extend({
 					var lv = v.live || {};
 					var ppp = v.ppp || {};
 					var port = (v.config && v.config.http_port) ? v.config.http_port : '8056';
+					activeHttpPort = parseInt(port, 10) || 0;
 					activeHttpBind = (v.config && v.config.http_bind) ? v.config.http_bind : '127.0.0.1';
-					var reachable = (parseInt(port, 10) > 0 && isMonReachableFromBrowser());
+					var reachable = (activeHttpPort > 0 && isMonReachableFromBrowser());
 					linkStandalone.href = reachable ? (getMonBase() + '/') : '#';
 					linkStandalone.className = reachable ? 'fx-btn' : 'fx-btn fx-hidden';
 					btnAudioToggle.disabled = !reachable;

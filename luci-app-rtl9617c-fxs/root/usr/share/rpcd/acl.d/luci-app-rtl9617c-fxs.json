@@ -9,7 +9,8 @@
 		},
 		"write": {
 			"ubus": {
-				"luci.rtl9617c-fxs": [ "set_hw", "selftest", "v90d_control", "h248_control" ]
+				"luci.rtl9617c-fxs": [ "set_hw", "selftest", "v90d_control", "h248_control" ],
+				"uci": [ "commit" ]
 			},
 			"uci": [ "rtl9617c_fxs_v90d", "rtl9617c_h248" ]
 		}

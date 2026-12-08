@@ -3,7 +3,7 @@ include $(INCLUDE_DIR)/kernel.mk
 
 PKG_NAME:=rtl9617c-fxs
 PKG_VERSION:=1.2.0
-PKG_RELEASE:=2
+PKG_RELEASE:=3
 PKG_LICENSE:=GPL-2.0-only
 
 include $(INCLUDE_DIR)/package.mk
@@ -61,9 +61,6 @@ define Package/rtl9617c-fxs-tools/install
 
 	$(INSTALL_DIR) $(1)/usr/share/rpcd/ucode
 	$(INSTALL_BIN) ./files/usr/share/rpcd/ucode/luci.rtl9617c-fxs $(1)/usr/share/rpcd/ucode/luci.rtl9617c-fxs
-
-	$(INSTALL_DIR) $(1)/usr/share/rpcd/acl.d
-	$(INSTALL_DATA) ./files/usr/share/rpcd/acl.d/rtl9617c-fxs.json $(1)/usr/share/rpcd/acl.d/rtl9617c-fxs.json
 endef
 
 $(eval $(call KernelPackage,rtl9617c-fxs))
