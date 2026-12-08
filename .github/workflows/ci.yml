@@ -1,0 +1,55 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  checks:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install gettext
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq gettext
+
+      - name: Run H.248 C11 unit tests (ASan + UBSan) and strict host compile
+        run: make -C rtl9617c-fxs-h248/tests check
+
+      - name: Strict host compile of fxs-bridge
+        run: |
+          tmpdir=$(mktemp -d)
+          trap 'rm -rf "$tmpdir"' EXIT
+          gcc -std=gnu11 -O2 -Wall -Wextra -Werror \
+            rtl9617c-fxs/tools/fxs-bridge.c -lm -o "$tmpdir/fxs-bridge"
+
+      - name: Validate shell scripts, JS, JSON, PO translations, and CSS
+        run: |
+          set -euo pipefail
+          for s in \
+            rtl9617c-fxs-h248/files/etc/init.d/rtl9617c-fxs-h248 \
+            rtl9617c-fxs-h248/files/etc/hotplug.d/iface/90-rtl9617c-fxs-h248 \
+            rtl9617c-fxs-v90d/files/etc/init.d/rtl9617c-fxs-v90d; do
+            sh -n "$s"
+          done
+          node --check luci-app-rtl9617c-fxs/htdocs/luci-static/resources/view/rtl9617c-fxs/dashboard.js
+          msgfmt -c -o /dev/null luci-app-rtl9617c-fxs/po/zh_Hans/rtl9617c-fxs.po
+          python3 - <<'PY'
+          import glob, json, re, sys
+          for path in glob.glob("**/*.json", recursive=True):
+              with open(path, encoding="utf-8") as f:
+                  json.load(f)
+          js = open("luci-app-rtl9617c-fxs/htdocs/luci-static/resources/view/rtl9617c-fxs/dashboard.js", encoding="utf-8").read()
+          po = open("luci-app-rtl9617c-fxs/po/zh_Hans/rtl9617c-fxs.po", encoding="utf-8").read()
+          js_keys = set(re.findall(r"_\('([^']+)'\)", js))
+          po_keys = set(re.findall(r'^msgid "((?:[^"\\]|\\.)+)"', po, re.M))
+          po_keys = {k.replace('\\"', '"') for k in po_keys}
+          missing = sorted(js_keys - po_keys)
+          assert not missing, f"Missing zh_Hans PO keys: {missing}"
+          css = open("luci-app-rtl9617c-fxs/htdocs/luci-static/resources/rtl9617c-fxs/fxs.css", encoding="utf-8").read()
+          assert css.count("{") == css.count("}"), "Unbalanced braces in fxs.css"
+          assert 'not([data-argon-mode="light"])' not in css, "Regressed dark-mode selector in fxs.css"
+          print(f"FXS JS keys={len(js_keys)}, PO keys={len(po_keys)}, missing=0")
+          PY
