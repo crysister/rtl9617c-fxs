@@ -114,7 +114,9 @@ jobs:
                   if 'fuzzy' in [tok.strip() for tok in line[2:].split(',')]:
                       pending_fuzzy = True
                   continue
-              if not line or line.startswith('#~'):
+              if not line:
+                  continue
+              if line.startswith('#~'):
                   pending_fuzzy = False
                   continue
               if line.startswith('#'):
