@@ -2421,10 +2421,13 @@ static int fxs_activate_device(struct rtl9617c_fxs *fxs)
 	/*
 	 * Pinmux: PMUX_104 (SSP0) | PMUX_106 (PER_SPI / voip_spi).
 	 * On PEF31001 boards (TYFZA1), GPIO_206 and GPIO_207 are LED_PWR_G / LED_PPP_G,
-	 * so only clear GPIO_200..203 (0x000f) and GPIO_208..211 (0x0f00).
-	 * On Le964x ZSI boards (PT1500-H10), keep original 0x0fc0 mask untouched.
+	 * and GPIO_202 (FPGA) / GPIO_203 (ASIC) are wired to the physical LED toggle
+	 * button (btn_led). Taurus PER_SPI operates cleanly via PMUX_106 without
+	 * clearing GPIO_200..203 in GPIO_MUX_2, so only clear GPIO_208..211 (0x0f00)
+	 * for SSP0 PCM.
+	 * On Le964x ZSI boards (PT1500-H10), keep original 0x0fc0|0x000f mask untouched.
 	 * Use syscon regmap_update_bits() and save/restore only the exact FXS bits
-	 * so concurrent pinctrl/LED changes on sibling bits are never clobbered.
+	 * so concurrent pinctrl/LED/button changes on sibling bits are never clobbered.
 	 */
 	fxs->saved_mux1_bits  = fxs_glb_read(fxs, TAURUS_GLB_PIN_MUX_1_OFF) &
 				TAURUS_PIN_MUX_1_FXS_MASK;
@@ -2692,7 +2695,7 @@ static int rtl9617c_fxs_probe(struct platform_device *pdev)
 
 	fxs->gpio2_clear_mask = (fxs->req_type == FXS_SLIC_PEF31001 ||
 				 (fxs->req_type == FXS_SLIC_AUTO && fxs->reset_gpio)) ?
-				(0x0000000fU | 0x00000f00U) :
+				0x00000f00U :
 				(0x0000000fU | 0x00000fc0U);
 
 	fxs->glb_regmap = syscon_regmap_lookup_by_compatible("realtek,taurus-soc");
