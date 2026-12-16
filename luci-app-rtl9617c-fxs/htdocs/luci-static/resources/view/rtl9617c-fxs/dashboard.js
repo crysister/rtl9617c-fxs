@@ -845,6 +845,7 @@ return view.extend({
 				badgeHook.textContent = s.hook ? _('OFF-HOOK') : _('ON-HOOK');
 
 				var isDxs = String(s.chip || '').indexOf('PEF3100') === 0;
+				var isSi3219x = String(s.chip || '').indexOf('Si3219') === 0;
 				kpiChip.textContent = s.chip || 'SLIC';
 				if (isDxs) {
 					var pcnNum = parseInt(s.pcn || '0', 16) || 0;
@@ -853,6 +854,11 @@ return view.extend({
 					headerSub.textContent = _('Native ARM64 PCM SLIC management (MaxLinear/Infineon PEF31001 DuSLIC-XS, blob-free Mask ROM)');
 					hwDesc.textContent = _('Native ARM64 PCM driver for MaxLinear/Infineon PEF31001 (built-in Mask ROM + open-source IB12/600Ω tables). Exposes /dev/fxs0 (8 kHz S16_LE PCM + ioctl) and ALSA hw:0,0 for VoIP/SIP, analog handsets, or 56k modems without using MIPS PE0/PE1.');
 					btnLoopback.textContent = '⚡ ' + _('PCM Loopback Self-Test');
+				} else if (isSi3219x) {
+					kpiChipSub.textContent = 'ID=' + s.pcn + ' rev=' + s.rcn + ' (' + s.channels + 'ch ISI)';
+					headerSub.textContent = _('Native ARM64 ISI SLIC management (Silicon Labs Si32192-FM1 ProSLIC, blob-free ROM DSP)');
+					hwDesc.textContent = _('Native ARM64 3-wire ISI driver for Silicon Labs Si32192-FM1 ProSLIC (built-in ROM DSP + open-source LCCB/600Ω/CN tables). Exposes /dev/fxs0 (8 kHz S16_LE PCM + ioctl) and ALSA hw:0,0 for VoIP/SIP, analog handsets, or 56k modems without using MIPS PE0/PE1.');
+					btnLoopback.textContent = '⚡ ' + _('ISI Loopback Self-Test');
 				} else {
 					kpiChipSub.textContent = 'RCN=' + s.rcn + ' PCN=' + s.pcn + ' (' + s.channels + 'ch ZSI)';
 					headerSub.textContent = _('Native ARM64 ZSI SLIC management (Microsemi Le9641/Le9643)');

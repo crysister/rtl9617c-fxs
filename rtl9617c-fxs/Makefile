@@ -2,15 +2,15 @@ include $(TOPDIR)/rules.mk
 include $(INCLUDE_DIR)/kernel.mk
 
 PKG_NAME:=rtl9617c-fxs
-PKG_VERSION:=1.2.0
-PKG_RELEASE:=6
+PKG_VERSION:=1.3.0
+PKG_RELEASE:=1
 PKG_LICENSE:=GPL-2.0-only
 
 include $(INCLUDE_DIR)/package.mk
 
 define KernelPackage/rtl9617c-fxs
   SUBMENU:=Sound Support
-  TITLE:=Realtek RTL9617C native ARM64 FXS/POTS & ALSA driver (Le9641/Le9643/PEF31001)
+  TITLE:=Realtek RTL9617C/9615C native ARM64 FXS/POTS & ALSA driver (Le964x/PEF31001/Si32192)
   DEPENDS:=@TARGET_rtl9617c +kmod-sound-core
   FILES:=$(PKG_BUILD_DIR)/kmod/rtl9617c-fxs.ko
   AUTOLOAD:=$(call AutoLoad,65,rtl9617c-fxs)
@@ -19,8 +19,9 @@ endef
 
 define KernelPackage/rtl9617c-fxs/description
   Native ARM64 Cortina SSP0 + DMA_SSP + PER_SPI driver for Microsemi miSLIC
-  ZSI codecs (Le9641PQC / Le9643ZZ on PT1500-H10) and MaxLinear/Infineon
-  DuSLIC-XS SPI+PCM codecs (PEF31001 on Tianyi TYFZA1). Keeps MIPS PE0/PE1
+  ZSI codecs (Le9641PQC / Le9643ZZ on PT1500-H10), MaxLinear/Infineon
+  DuSLIC-XS SPI+PCM codecs (PEF31001 on Tianyi TYFZA1), and Silicon Labs
+  ProSLIC ISI codecs (Si32192-FM1 on Generic X67S). Keeps MIPS PE0/PE1
   100% free for network offload/WFO. Exposes /dev/fxs0 (8 kHz S16_LE PCM +
   ioctl), ALSA sound card (hw:0,0), /sys/class/fxs/fxs0/ sysfs controls,
   and LED trigger "fxs0". Gracefully detects non-FXS hardware (e.g.
