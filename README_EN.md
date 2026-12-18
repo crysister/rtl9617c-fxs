@@ -76,9 +76,11 @@ flowchart LR
     KMOD --> LED["LED_FXS<br/>(fxs0 Trigger)"]
     CHR --> TOOLS["rtl9617c-fxs-tools<br/>fxs-bridge CLI & rpcd/ubus"]
     CHR -.->|"Optional Package<br/>Pure C11 Zero-Python"| H248["rtl9617c-fxs-h248<br/>fxs-h248d (RFC 3525 H.248)<br/>DTMF + G.711 RTP + Hotplug"]
+    CHR -.->|"SIP / UDP"| SIP["rtl9617c-fxs-sip<br/>fxs-sipd · Digest + G.711 RTP"]
     CHR -.->|"Optional Package<br/>Unselected by Default"| V90D["rtl9617c-fxs-v90d<br/>libv90modem + pppd proxyarp<br/>+ :8056 Web Audio Monitor"]
     TOOLS --> LUCI["luci-app-rtl9617c-fxs<br/>LuCI Dashboard & Oscilloscope"]
     H248 -.-> LUCI
+    SIP -.-> LUCI
     V90D -.-> LUCI
 ```
 
@@ -90,7 +92,8 @@ flowchart LR
 | :--- | :--- | :---: | :--- |
 | **`kmod-rtl9617c-fxs`** | `Kernel modules → Sound Support` | H10 / TYFZA1 on / H01 off | Native ARM64 `Le9641`/`Le9643` ZSI & `PEF31001` PCM driver (`/dev/fxs0`, ALSA `hw:0,0`, sysfs, `fxs0` LED trigger) |
 | **`rtl9617c-fxs-tools`** | `Utilities` | H10 / TYFZA1 on / H01 off | `fxs-bridge` diagnostic CLI (DTMF, loopback, echo, raw PCM TCP) & `luci.rtl9617c-fxs` backend |
-| **`luci-app-rtl9617c-fxs`** | `LuCI → Applications` | H10 / TYFZA1 on / H01 off | Bilingual LuCI dashboard (Hardware, H.248 Voice, and 56k Dial-Up tabs; auto-hides on non-FXS hardware) |
+| **`luci-app-rtl9617c-fxs`** | `LuCI → Applications` | H10 / TYFZA1 on / H01 off | Bilingual LuCI dashboard (Hardware, SIP Voice, H.248 Voice, and 56k Dial-Up tabs; auto-hides on non-FXS hardware) |
+| **`rtl9617c-fxs-sip`** | `Network` | **Optional (disabled by default)** | Single-line SIP/UDP phone with Digest MD5, an optional outbound proxy and G.711 RTP |
 | **`rtl9617c-fxs-h248`** | `Network` | **Optional (disabled by default)** | Lightweight pure-C11 H.248/MEGACO (RFC 3525) carrier voice gateway `fxs-h248d` (zero Python, hotplug IP tracking, primary/backup MGC failover) |
 | **`rtl9617c-fxs-v90d`** | `Network` | **Unselected** | Optional retro 56k V.92/V.90 dial-up PPP server + `:8056` live Web Audio dial-tone monitor |
 
@@ -111,6 +114,14 @@ src-git rtl9617c https://github.com/crysister/rtl9617c-packages.git
 ```
 
 Select `kmod-rtl9617c-fxs`, `rtl9617c-fxs-tools`, `luci-app-rtl9617c-fxs` in `make menuconfig` (plus `Network → rtl9617c-fxs-h248` for carrier H.248 voice VLANs, or `Network → rtl9617c-fxs-v90d` for the optional retro 56k server; both enforce exclusive access to `/dev/fxs0`).
+
+For SIP, select **Network → rtl9617c-fxs-sip**. Keep the sibling `rtl9617c-fxs-h248/src` directory in the feed for the shared FXS, DTMF and RTP sources. Only one daemon can own the line at a time.
+
+In **SIP / IMS Voice**, set the interface, primary and backup servers, domain, username and password. The domain defaults to the primary server. Authentication defaults to the username. An outbound proxy overrides the primary next hop. Registration timeouts and 5xx responses rotate through resolved peers. Existing calls retain their peer. Protect `/etc/config/rtl9617c_sip` with mode 0600 and restart `/etc/init.d/rtl9617c-fxs-sip`. Check `registered`, `active_ip` and `active_port` in `/var/run/rtl9617c-fxs/sip_status.json`.
+
+Set `strict_port=0` only if your trusted signalling peers use other source ports. The default checks both IP and port. Dial and press `#`, wait four seconds, or reach the digit limit. Numbers listed in `immediate` are sent immediately. Leave this field blank to disable immediate dialling. Use test extensions for verification. Set `telephone_event_pt` to 96 through 127 for negotiated RFC 4733 transmission or 0 for in-band DTMF.
+
+This single-account SIP/IPv4 UDP client supports Digest MD5, one G.711 audio stream, 183 early media, outbound 100rel/PRACK and incoming re-INVITE/UPDATE. Use a trusted voice network. TLS, SRTP and IMS AKA are unsupported. Run `make -C rtl9617c-fxs-sip/tests check` on Linux for protocol and UDP failover tests.
 
 To enable H.248 / MEGACO voice after flashing:
 ```sh

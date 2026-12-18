@@ -2,7 +2,7 @@ include $(TOPDIR)/rules.mk
 
 PKG_NAME:=rtl9617c-fxs-h248
 PKG_VERSION:=1.0.0
-PKG_RELEASE:=2
+PKG_RELEASE:=4
 PKG_LICENSE:=GPL-2.0-only
 
 include $(INCLUDE_DIR)/package.mk
@@ -37,6 +37,7 @@ define Build/Compile
 	$(TARGET_CC) $(TARGET_CFLAGS) $(TARGET_LDFLAGS) \
 		-std=c11 -D_GNU_SOURCE -O2 -Wall -Wextra -Werror -pthread \
 		$(PKG_BUILD_DIR)/src/fxs-h248d.c \
+		$(PKG_BUILD_DIR)/src/fxs_media.c \
 		$(PKG_BUILD_DIR)/src/megaco.c \
 		$(PKG_BUILD_DIR)/src/dtmf.c \
 		$(PKG_BUILD_DIR)/src/g711.c \

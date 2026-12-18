@@ -42,6 +42,22 @@ var callH248Control = rpc.declare({
 	reject: true
 });
 
+var callSipSave = rpc.declare({
+	object: 'luci.rtl9617c-fxs',
+	method: 'sip_save',
+	params: ['settings'],
+	expect: {},
+	reject: true
+});
+
+var callSipControl = rpc.declare({
+	object: 'luci.rtl9617c-fxs',
+	method: 'sip_control',
+	params: ['action'],
+	expect: {},
+	reject: true
+});
+
 var callGetLog = rpc.declare({
 	object: 'luci.rtl9617c-fxs',
 	method: 'get_log',
@@ -71,8 +87,9 @@ return view.extend({
 	render: function(data) {
 		var st = data[0] || {};
 		var canWrite = L.hasViewPermission();
-		var activeTab = (st.h248 && st.h248.installed && st.h248.running) ? 'h248'
-			: ((st.v90d && st.v90d.installed && st.v90d.running) ? 'v90d' : 'hw');
+		var activeTab = (st.sip && st.sip.installed && st.sip.running) ? 'sip'
+			: ((st.h248 && st.h248.installed && st.h248.running) ? 'h248'
+			: ((st.v90d && st.v90d.installed && st.v90d.running) ? 'v90d' : 'hw'));
 
 		if (!document.getElementById('rtlfxs-css')) {
 			document.head.appendChild(E('link', {
@@ -129,6 +146,9 @@ return view.extend({
 		var kpiModem = E('div', { class: 'v' }, '-');
 		var kpiModemSub = E('div', { class: 'd' }, '-');
 		var kpiCardH248 = E('div', { class: 'fx-kpi fx-hidden' }, [E('div', { class: 'k' }, _('H.248 Voice')), kpiH248, kpiH248Sub]);
+		var kpiSip = E('div', { class: 'v' }, '-');
+		var kpiSipSub = E('div', { class: 'd' }, '-');
+		var kpiCardSip = E('div', { class: 'fx-kpi fx-hidden' }, [E('div', { class: 'k' }, _('SIP Voice')), kpiSip, kpiSipSub]);
 		var kpiCardV90 = E('div', { class: 'fx-kpi fx-hidden' }, [E('div', { class: 'k' }, _('56k Dial-Up')), kpiModem, kpiModemSub]);
 
 		/* Hardware control inputs */
@@ -220,6 +240,60 @@ return view.extend({
 		var h248LiveText = E('div', { class: 'fx-desc' }, '-');
 		var h248StatsText = E('div', { class: 'fx-desc', style: 'font-family:var(--fx-mono);font-size:12px' }, '-');
 		var h248LogPre = E('pre', { class: 'fx-log' }, _('Click Refresh to load H.248 voice logs...'));
+
+		/* SIP / IMS form controls */
+		var sipCfg = (st.sip && st.sip.config) ? st.sip.config : {};
+		var chkSipEn = E('input', { type: 'checkbox', checked: sipCfg.enabled === '1' ? 'checked' : null });
+		var chkSipSym = E('input', { type: 'checkbox', checked: sipCfg.symmetric_rtp === '1' ? 'checked' : null });
+		var chkSipVerb = E('input', { type: 'checkbox', checked: sipCfg.verbose === '1' ? 'checked' : null });
+		var inpSipIface = E('input', { type: 'text', placeholder: 'voip', value: sipCfg.interface || 'voip' });
+		var inpSipLocalIp = E('input', { type: 'text', placeholder: _('Auto from voice interface'), value: sipCfg.local_ip || '' });
+		var inpSipLocalPort = E('input', { type: 'number', min: '1', max: '65535', value: sipCfg.local_port || '5060' });
+		var inpSipServer = E('input', { type: 'text', placeholder: _('Registrar host/IP, e.g. xx.ctcims.cn'), value: sipCfg.server || '' });
+		var inpSipServerPort = E('input', { type: 'number', min: '1', max: '65535', value: sipCfg.server_port || '5060' });
+		var inpSipBackup = E('input', { type: 'text', value: sipCfg.backup_server || '' });
+		var inpSipBackupPort = E('input', { type: 'number', min: '1', max: '65535', value: sipCfg.backup_server_port || '5060' });
+		var inpSipAgent = E('input', { type: 'text', value: sipCfg.user_agent || 'fxs-sipd/1.0', maxlength: '127' });
+		var inpSipImmediate = E('input', { type: 'text', value: sipCfg.immediate || '' });
+		var inpSipEvent = E('input', { type: 'text', value: sipCfg.telephone_event_pt || '0' });
+		var chkSipStrict = E('input', { type: 'checkbox', checked: sipCfg.strict_port === '1' ? 'checked' : null });
+		var chkSipPpi = E('input', { type: 'checkbox', checked: sipCfg.p_preferred_identity === '1' ? 'checked' : null });
+		var inpSipProxy = E('input', { type: 'text', placeholder: _('Outbound proxy / BAC IP (optional)'), value: sipCfg.outbound_proxy || '' });
+		var inpSipProxyPort = E('input', { type: 'number', min: '1', max: '65535', value: sipCfg.outbound_proxy_port || '5060' });
+		var inpSipDomain = E('input', { type: 'text', placeholder: 'xx.ctcims.cn', value: sipCfg.domain || '' });
+		var inpSipUser = E('input', { type: 'text', placeholder: '+8621xxxxxxxx', value: sipCfg.username || '' });
+		var inpSipAuthUser = E('input', { type: 'text', placeholder: _('Defaults to username'), value: sipCfg.auth_username || '' });
+		var inpSipPassword = E('input', { type: 'password', autocomplete: 'new-password', placeholder: sipCfg.password_set ? _('Unchanged if left blank') : _('VoIP auth password'), value: '' });
+		var inpSipExpires = E('input', { type: 'number', min: '60', max: '86400', value: sipCfg.expires || '3600' });
+		var inpSipRtpPort = E('input', { type: 'number', min: '1024', max: '65535', value: sipCfg.rtp_port || '9000' });
+		var selSipCodec = E('select', {}, [
+			E('option', { value: 'pcma' }, _('G.711 A-law (PCMA / PT=8, CN Default)')),
+			E('option', { value: 'pcmu' }, _('G.711 μ-law (PCMU / PT=0)'))
+		]);
+		var selSipAc = E('select', {}, [
+			E('option', { value: 'cn' }, _('China PSTN (Recommended)')),
+			E('option', { value: '600r' }, _('600Ω Flat')),
+			E('option', { value: 'raw' }, _('Bypass'))
+		]);
+		var selSipDial = E('select', {}, [
+			E('option', { value: 'dial' }, _('China PSTN (450 Hz)')),
+			E('option', { value: 'us_dial' }, _('North America (350+440 Hz)')),
+			E('option', { value: 'jp_dial' }, _('Japan NTT (400 Hz)')),
+			E('option', { value: 'off' }, _('No Dial Tone'))
+		]);
+		var inpSipDigTo = E('input', { type: 'number', min: '1', max: '15', value: sipCfg.digit_timeout || '4' });
+		var inpSipMaxDig = E('input', { type: 'number', min: '1', max: '32', value: sipCfg.max_digits || '11' });
+		var inpSipKa = E('input', { type: 'number', min: '0', max: '3600', value: sipCfg.keepalive || '180' });
+
+		selSipCodec.value = sipCfg.codec || 'pcma';
+		selSipAc.value = sipCfg.ac_profile || 'cn';
+		selSipDial.value = sipCfg.dial_tone || 'dial';
+
+		var sipRegPill = E('span', { class: 'fx-pill' }, '-');
+		var sipCallPill = E('span', { class: 'fx-pill' }, '-');
+		var sipLiveText = E('div', { class: 'fx-desc' }, '-');
+		var sipStatsText = E('div', { class: 'fx-desc', style: 'font-family:var(--fx-mono);font-size:12px' }, '-');
+		var sipLogPre = E('pre', { class: 'fx-log' }, _('Click Refresh to load SIP voice logs...'));
 
 		/* V90D form controls */
 		var v90Cfg = (st.v90d && st.v90d.config) ? st.v90d.config : {};
@@ -456,29 +530,36 @@ return view.extend({
 
 		/* Tab buttons & panels (optional tabs hidden unless installed) */
 		var hasH248 = !!(st.h248 && st.h248.installed);
+		var hasSip = !!(st.sip && st.sip.installed);
 		var hasV90 = !!(st.v90d && st.v90d.installed);
 		var tabBtnHw = E('button', { type: 'button', class: 'fx-tab' }, _('FXS Hardware & Telephony'));
 		var tabBtnH248 = E('button', { type: 'button', class: 'fx-tab fx-hidden' }, _('H.248 / MEGACO Voice'));
+		var tabBtnSip = E('button', { type: 'button', class: 'fx-tab fx-hidden' }, _('SIP / IMS Voice'));
 		var tabBtnV90 = E('button', { type: 'button', class: 'fx-tab fx-hidden' }, _('Retro 56k Dial-Up (Optional)'));
-		var tabBar = E('div', { class: 'fx-tabs fx-hidden' }, [tabBtnHw, tabBtnH248, tabBtnV90]);
+		var tabBar = E('div', { class: 'fx-tabs fx-hidden' }, [tabBtnHw, tabBtnSip, tabBtnH248, tabBtnV90]);
 		var panelHw = E('div', {});
 		var panelH248 = E('div', { class: 'fx-hidden' });
+		var panelSip = E('div', { class: 'fx-hidden' });
 		var panelV90 = E('div', { class: 'fx-hidden' });
 
 		function setTab(name) {
 			if (name === 'h248' && !hasH248) name = 'hw';
+			if (name === 'sip' && !hasSip) name = 'hw';
 			if (name === 'v90d' && !hasV90) name = 'hw';
 			activeTab = name;
-			tabBar.className = (hasH248 || hasV90) ? 'fx-tabs' : 'fx-tabs fx-hidden';
+			tabBar.className = (hasH248 || hasSip || hasV90) ? 'fx-tabs' : 'fx-tabs fx-hidden';
 			tabBtnHw.className = 'fx-tab' + (name === 'hw' ? ' active' : '');
 			tabBtnH248.className = 'fx-tab' + (name === 'h248' ? ' active' : '') + (hasH248 ? '' : ' fx-hidden');
+			tabBtnSip.className = 'fx-tab' + (name === 'sip' ? ' active' : '') + (hasSip ? '' : ' fx-hidden');
 			tabBtnV90.className = 'fx-tab' + (name === 'v90d' ? ' active' : '') + (hasV90 ? '' : ' fx-hidden');
 			panelHw.className = (name === 'hw') ? '' : 'fx-hidden';
 			panelH248.className = (hasH248 && name === 'h248') ? '' : 'fx-hidden';
+			panelSip.className = (hasSip && name === 'sip') ? '' : 'fx-hidden';
 			panelV90.className = (hasV90 && name === 'v90d') ? '' : 'fx-hidden';
 		}
 		tabBtnHw.addEventListener('click', function() { setTab('hw'); });
 		tabBtnH248.addEventListener('click', function() { if (hasH248) setTab('h248'); });
+		tabBtnSip.addEventListener('click', function() { if (hasSip) setTab('sip'); });
 		tabBtnV90.addEventListener('click', function() { if (hasV90) setTab('v90d'); });
 
 		/* Populate Hardware panel */
@@ -692,6 +773,163 @@ return view.extend({
 
 		panelH248.appendChild(h248InstalledWrap);
 
+		/* Populate SIP panel (shown only when rtl9617c-fxs-sip is installed) */
+		var sipInstalledWrap = E('div', {});
+
+		sipInstalledWrap.appendChild(E('div', { class: 'fx-card' }, [
+			E('h3', {}, [
+				E('span', {}, _('SIP / IMS Live Registration & Call Status')),
+				E('span', { class: 'fx-badges' }, [sipRegPill, sipCallPill])
+			]),
+			sipLiveText,
+			sipStatsText
+		]));
+
+		sipInstalledWrap.appendChild(E('div', { class: 'fx-card' }, [
+			E('h3', {}, _('SIP / IMS Voice Configuration')),
+			E('p', { class: 'fx-desc' }, _('Use a SIP account with UDP and G.711. Stop H.248 and 56k dial-up before enabling SIP. Use PT 0 for in-band DTMF or a dynamic PT for RFC 4733.')),
+			E('div', { class: 'fx-form-grid' }, [
+				E('label', { class: 'fx-check' }, [chkSipEn, _('Enable SIP / IMS Voice')]),
+				E('label', { class: 'fx-check' }, [chkSipSym, _('Symmetric RTP (NAT Port Learning)')]),
+				E('label', { class: 'fx-check' }, [chkSipStrict, _('Require configured SIP source port')]),
+				E('label', { class: 'fx-check' }, [chkSipPpi, _('Send P-Preferred-Identity')]),
+				E('label', { class: 'fx-check' }, [chkSipVerb, _('Verbose Signaling Logs')]),
+				E('div', { class: 'fx-field' }, [E('label', {}, _('Voice Network Interface')), inpSipIface]),
+				E('div', { class: 'fx-field' }, [E('label', {}, _('Static Local IP (Optional)')), inpSipLocalIp]),
+				E('div', { class: 'fx-field' }, [E('label', {}, _('Local SIP UDP Port')), inpSipLocalPort]),
+				E('div', { class: 'fx-field' }, [E('label', {}, _('Registrar / SIP Server')), inpSipServer]),
+				E('div', { class: 'fx-field' }, [E('label', {}, _('Registrar Port')), inpSipServerPort]),
+				E('div', { class: 'fx-field' }, [E('label', {}, _('Backup SIP server')), inpSipBackup]),
+				E('div', { class: 'fx-field' }, [E('label', {}, _('Backup SIP port')), inpSipBackupPort]),
+				E('div', { class: 'fx-field' }, [E('label', {}, _('SIP User-Agent')), inpSipAgent]),
+				E('div', { class: 'fx-field' }, [E('label', {}, _('Dial immediately (separate with |)')), inpSipImmediate]),
+				E('div', { class: 'fx-field' }, [E('label', {}, _('Telephone-event PT (0 or 96-127)')), inpSipEvent]),
+				E('div', { class: 'fx-field' }, [E('label', {}, _('Outbound Proxy / BAC (Optional)')), inpSipProxy]),
+				E('div', { class: 'fx-field' }, [E('label', {}, _('Outbound Proxy Port')), inpSipProxyPort]),
+				E('div', { class: 'fx-field' }, [E('label', {}, _('SIP Domain')), inpSipDomain]),
+				E('div', { class: 'fx-field' }, [E('label', {}, _('Username (AOR User)')), inpSipUser]),
+				E('div', { class: 'fx-field' }, [E('label', {}, _('Auth Username (Optional)')), inpSipAuthUser]),
+				E('div', { class: 'fx-field' }, [E('label', {}, _('Auth Password')), inpSipPassword]),
+				E('div', { class: 'fx-field' }, [E('label', {}, _('Register Expires (s)')), inpSipExpires]),
+				E('div', { class: 'fx-field' }, [E('label', {}, _('Local RTP UDP Port')), inpSipRtpPort]),
+				E('div', { class: 'fx-field' }, [E('label', {}, _('G.711 Voice Codec')), selSipCodec]),
+				E('div', { class: 'fx-field' }, [E('label', {}, _('AC Impedance Profile')), selSipAc]),
+				E('div', { class: 'fx-field' }, [E('label', {}, _('Dial Tone Region')), selSipDial]),
+				E('div', { class: 'fx-field' }, [E('label', {}, _('Inter-Digit Timeout (s)')), inpSipDigTo]),
+				E('div', { class: 'fx-field' }, [E('label', {}, _('Max Dial Digits')), inpSipMaxDig]),
+				E('div', { class: 'fx-field' }, [E('label', {}, _('OPTIONS Keepalive (s, 0=off)')), inpSipKa])
+			]),
+			E('div', { class: 'fx-actions' }, [
+				E('button', {
+					type: 'button',
+					class: 'fx-btn primary',
+					disabled: canWrite ? null : 'disabled',
+					click: function() {
+						var server = (inpSipServer.value || '').trim();
+						var user = (inpSipUser.value || '').trim();
+						if (chkSipEn.checked && (!/^(0|9[6-9]|1[01][0-9]|12[0-7])$/.test(inpSipEvent.value) ||
+							!/^[0-9*|, ]{0,127}$/.test(inpSipImmediate.value) ||
+							!/^[A-Za-z0-9 ._+()\/-]{1,127}$/.test(inpSipAgent.value))) {
+							ui.addNotification(null, E('p', _('Check User-Agent, immediate numbers and telephone-event PT.')), 'error');
+							return;
+						}
+						if (chkSipEn.checked && (!server || !user)) {
+							ui.addNotification(null, E('p', _('Please enter the registrar and username before enabling SIP.')), 'error');
+							return;
+						}
+						callSipSave({
+							enabled: chkSipEn.checked ? '1' : '0',
+							interface: (inpSipIface.value || 'voip').trim(),
+							local_ip: (inpSipLocalIp.value || '').trim(),
+							local_port: inpSipLocalPort.value || '5060',
+							server: server,
+							server_port: inpSipServerPort.value || '5060',
+							backup_server: (inpSipBackup.value || '').trim(),
+							backup_server_port: (inpSipBackupPort.value || '5060').trim(),
+							user_agent: (inpSipAgent.value || 'fxs-sipd/1.0').trim(),
+							immediate: inpSipImmediate.value.trim(),
+							telephone_event_pt: (inpSipEvent.value || '0').trim(),
+							strict_port: chkSipStrict.checked ? '1' : '0',
+							p_preferred_identity: chkSipPpi.checked ? '1' : '0',
+							outbound_proxy: (inpSipProxy.value || '').trim(),
+							outbound_proxy_port: inpSipProxyPort.value || '5060',
+							domain: (inpSipDomain.value || '').trim(),
+							username: user,
+							auth_username: (inpSipAuthUser.value || '').trim(),
+							password: inpSipPassword.value,
+							expires: inpSipExpires.value || '3600',
+							rtp_port: inpSipRtpPort.value || '9000',
+							codec: selSipCodec.value,
+							ac_profile: selSipAc.value,
+							dial_tone: selSipDial.value,
+							digit_timeout: inpSipDigTo.value || '4',
+							max_digits: inpSipMaxDig.value || '11',
+							keepalive: inpSipKa.value || '180',
+							symmetric_rtp: chkSipSym.checked ? '1' : '0',
+							verbose: chkSipVerb.checked ? '1' : '0'
+						}).then(function(res) {
+							if (controlFailed(res))
+								throw new Error(rpcErrText(res));
+							inpSipPassword.value = '';
+							inpSipPassword.placeholder = _('Unchanged if left blank');
+							return callSipControl(chkSipEn.checked ? 'restart' : 'stop');
+						}).then(function(res) {
+							if (controlFailed(res)) {
+								ui.addNotification(null, E('p', rpcErrText(res)), 'error');
+							} else {
+								ui.addNotification(null, E('p', chkSipEn.checked ? _('SIP voice settings saved and service restarted.') : _('SIP voice service stopped; FXS port released.')), 'info');
+							}
+							return callStatus().then(updateUI);
+						}).catch(function(err) {
+							ui.addNotification(null, E('p', _('Save failed: ') + String(err)), 'error');
+						});
+					}
+				}, _('Save & Apply')),
+				E('button', {
+					type: 'button',
+					class: 'fx-btn',
+					disabled: canWrite ? null : 'disabled',
+					click: function() {
+						callSipControl('restart').then(function(res) {
+							if (controlFailed(res))
+								ui.addNotification(null, E('p', rpcErrText(res)), 'error');
+							return callStatus().then(updateUI);
+						}).catch(showRpcErr);
+					}
+				}, _('Restart Service')),
+				E('button', {
+					type: 'button',
+					class: 'fx-btn danger',
+					disabled: canWrite ? null : 'disabled',
+					click: function() {
+						callSipControl('stop').then(function(res) {
+							if (controlFailed(res))
+								ui.addNotification(null, E('p', rpcErrText(res)), 'error');
+							return callStatus().then(updateUI);
+						}).catch(showRpcErr);
+					}
+				}, _('Stop Service'))
+			])
+		]));
+
+		sipInstalledWrap.appendChild(E('div', { class: 'fx-card' }, [
+			E('h3', {}, [
+				E('span', {}, _('SIP Signaling & RTP Logs')),
+				E('button', {
+					type: 'button',
+					class: 'fx-btn',
+					click: function() {
+						callGetLog().then(function(l) {
+							sipLogPre.textContent = (l && l.sip_log) ? l.sip_log : '(empty)';
+						});
+					}
+				}, '🔄 ' + _('Refresh Logs'))
+			]),
+			sipLogPre
+		]));
+
+		panelSip.appendChild(sipInstalledWrap);
+
 		/* Populate V90D panel (shown only when rtl9617c-fxs-v90d is installed) */
 		var v90InstalledWrap = E('div', {});
 
@@ -882,10 +1120,13 @@ return view.extend({
 			}
 
 			var h = s.h248 || {};
+			var sp = s.sip || {};
 			var v = s.v90d || {};
 			hasH248 = !!h.installed;
+			hasSip = !!sp.installed;
 			hasV90 = !!v.installed;
 			kpiCardH248.className = hasH248 ? 'fx-kpi' : 'fx-kpi fx-hidden';
+			kpiCardSip.className = hasSip ? 'fx-kpi' : 'fx-kpi fx-hidden';
 			kpiCardV90.className = hasV90 ? 'fx-kpi' : 'fx-kpi fx-hidden';
 			setTab(activeTab);
 
@@ -924,6 +1165,43 @@ return view.extend({
 						' drops=' + (hl.rtp_drops || 0) + ' bad_src=' + (hl.rtp_bad_src || 0) +
 						' | calls=' + (hl.calls_total || 0) +
 						(hl.last_error ? (' | ER=' + hl.last_error) : '');
+				}
+			}
+
+			if (hasSip) {
+				if (!sp.running) {
+					kpiSip.textContent = _('Stopped');
+					kpiSipSub.textContent = (sp.config && sp.config.server) ? sp.config.server : _('Unconfigured');
+					sipRegPill.className = 'fx-pill';
+					sipRegPill.textContent = _('STOPPED');
+					sipCallPill.className = 'fx-pill';
+					sipCallPill.textContent = _('IDLE');
+					sipLiveText.textContent = _('SIP voice service is stopped. Configure your voice VLAN interface, registrar and account below, then enable the service.');
+					sipStatsText.textContent = '-';
+				} else {
+					var sl = sp.live || {};
+					var regOk = !!sl.registered;
+					var cstate = String(sl.call_state || 'idle').toUpperCase();
+
+					kpiSip.textContent = regOk ? ((cstate !== 'IDLE') ? cstate : _('REGISTERED')) : String(sl.reg_state || 'unregistered').toUpperCase();
+					kpiSipSub.textContent = (sl.username ? (sl.username + '@' + (sl.domain || '')) : '-');
+
+					sipRegPill.className = regOk ? 'fx-pill ok' : 'fx-pill warn';
+					sipRegPill.textContent = regOk ? _('REGISTERED') : String(sl.reg_state || 'unregistered').toUpperCase();
+					sipCallPill.className = (cstate === 'ACTIVE') ? 'fx-pill ok' : ((cstate === 'RINGING' || cstate === 'CALLING' || cstate === 'DIALING') ? 'fx-pill accent' : 'fx-pill');
+					sipCallPill.textContent = cstate;
+
+					sipLiveText.textContent = _('Server: ') + (sl.active_ip || sl.server || '-') + ':' + (sl.active_port || sl.server_port || 5060) +
+						' | ' + _('Account: ') + (sl.username || '-') + '@' + (sl.domain || '-') +
+						' | ' + _('Local: ') + (sl.local_ip || '-') + ':' + (sl.local_port || 5060) +
+						(sl.peer_ip ? (' | RTP: ' + sl.peer_ip + ':' + sl.peer_port + ' (' + (sl.codec || 'PCMA') + ')') : '') +
+						(sl.caller_id ? (' | ' + _('Caller ID: ') + sl.caller_id) : '') +
+						(sl.last_dialed ? (' | ' + _('Last Dialed: ') + sl.last_dialed) : '');
+					sipStatsText.textContent = 'SIP tx=' + (sl.sip_tx || 0) + ' rx=' + (sl.sip_rx || 0) + ' bad_src=' + (sl.sip_bad_src || 0) +
+						' | RTP tx=' + (sl.rtp_tx || 0) + ' rx=' + (sl.rtp_rx || 0) +
+						' drops=' + (sl.rtp_drops || 0) + ' bad_src=' + (sl.rtp_bad_src || 0) +
+						' | regs=' + (sl.reg_count || 0) + ' calls=' + (sl.calls_total || 0) +
+						(sl.last_error ? (' | last SIP ' + sl.last_error) : '');
 				}
 			}
 
@@ -1003,11 +1281,13 @@ return view.extend({
 				E('div', { class: 'fx-kpi' }, [E('div', { class: 'k' }, _('Line State')), kpiState, kpiStateSub]),
 				E('div', { class: 'fx-kpi' }, [E('div', { class: 'k' }, _('PCM Frames')), kpiFrames, kpiFramesSub]),
 				E('div', { class: 'fx-kpi' }, [E('div', { class: 'k' }, _('Audio Interface')), kpiAlsa, kpiAlsaSub]),
+				kpiCardSip,
 				kpiCardH248,
 				kpiCardV90
 			]),
 			tabBar,
 			panelHw,
+			panelSip,
 			panelH248,
 			panelV90
 		]);
