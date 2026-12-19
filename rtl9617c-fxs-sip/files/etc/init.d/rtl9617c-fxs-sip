@@ -1,0 +1,181 @@
+#!/bin/sh /etc/rc.common
+
+START=96
+STOP=10
+USE_PROCD=1
+
+CONF="rtl9617c_sip"
+BIN="/usr/bin/fxs-sipd"
+RUN_DIR="/var/run/rtl9617c-fxs"
+RUNTIME_CONF="$RUN_DIR/sip.conf"
+
+. /lib/functions/network.sh
+
+is_valid_ipv4() {
+	local ip="$1"
+	local old_ifs="$IFS"
+	local oct
+	case "$ip" in
+		""|*[!0-9.]*|.*|*.|*..*) return 1 ;;
+	esac
+	IFS=.
+	# shellcheck disable=SC2086
+	set -- $ip
+	IFS="$old_ifs"
+	[ $# -eq 4 ] || return 1
+	for oct in "$1" "$2" "$3" "$4"; do
+		case "$oct" in
+			""|0[0-9]*) return 1 ;;
+		esac
+		[ "${#oct}" -le 3 ] || return 1
+		[ "$oct" -ge 0 ] && [ "$oct" -le 255 ] || return 1
+	done
+	return 0
+}
+
+resolve_netdev() {
+	local iface="$1"
+	local dev=""
+	[ -n "$iface" ] || return 1
+	network_flush_cache
+	network_get_device dev "$iface" 2>/dev/null || dev=""
+	if [ -z "$dev" ]; then
+		case "$iface" in
+			*[!A-Za-z0-9._:-]*) return 1 ;;
+			*)
+				[ -d "/sys/class/net/$iface" ] && dev="$iface"
+				;;
+		esac
+	fi
+	case "$dev" in
+		""|*[!A-Za-z0-9._:-]*) return 1 ;;
+	esac
+	echo "$dev"
+	return 0
+}
+
+resolve_local_ip() {
+	local iface="$1"
+	local explicit_ip="$2"
+	local ip=""
+
+	if [ -n "$explicit_ip" ] && is_valid_ipv4 "$explicit_ip"; then
+		echo "$explicit_ip"
+		return 0
+	fi
+
+	if [ -n "$iface" ]; then
+		network_flush_cache
+		network_get_ipaddr ip "$iface" 2>/dev/null || ip=""
+		if is_valid_ipv4 "$ip"; then
+			echo "$ip"
+			return 0
+		fi
+		case "$iface" in
+			*[!A-Za-z0-9._:-]*) ;;
+			*)
+				ip="$(ip -4 -o addr show dev "$iface" scope global 2>/dev/null | awk '{sub(/\/.*/,"",$4); print $4; exit}')"
+				if is_valid_ipv4 "$ip"; then
+					echo "$ip"
+					return 0
+				fi
+				;;
+		esac
+	fi
+	return 1
+}
+
+start_service() {
+	[ -x "$BIN" ] || return 0
+
+	config_load "$CONF"
+
+	local enabled iface local_ip resolved_ip resolved_dev key value tmp
+	config_get_bool enabled main enabled 0
+	[ "$enabled" -eq 1 ] || return 0
+
+	# Mutual exclusion with H.248 voice and 56k dial-up on /dev/fxs0
+	if pidof fxs-h248d >/dev/null 2>&1; then
+		logger -t rtl9617c-fxs-sip "Refusing to start: fxs-h248d is currently active on /dev/fxs0"
+		return 1
+	fi
+	if pidof fxs-v90d >/dev/null 2>&1; then
+		logger -t rtl9617c-fxs-sip "Refusing to start: fxs-v90d is currently active on /dev/fxs0"
+		return 1
+	fi
+
+	if [ ! -c /dev/fxs0 ] && [ -d /sys/bus/platform/drivers/rtl9617c-fxs ]; then
+		local _i=0
+		while [ ! -c /dev/fxs0 ] && [ $_i -lt 10 ]; do
+			sleep 1
+			_i=$((_i + 1))
+		done
+	fi
+	[ -c /dev/fxs0 ] || {
+		logger -t rtl9617c-fxs-sip "Skipping start: /dev/fxs0 not present"
+		return 0
+	}
+
+	config_get iface main interface 'voip'
+	config_get local_ip main local_ip ''
+	if [ -n "$local_ip" ] && ! is_valid_ipv4 "$local_ip"; then
+		logger -t rtl9617c-fxs-sip "Invalid local_ip"
+		return 1
+	fi
+	resolved_ip="$(resolve_local_ip "$iface" "$local_ip")" || {
+		logger -t rtl9617c-fxs-sip "Waiting for IPv4 on $iface"
+		return 0
+	}
+	resolved_dev="$(resolve_netdev "$iface" 2>/dev/null || true)"
+
+	# Keep the password out of procd arguments and preserve literal spaces,
+	# equals signs and backslashes. Never publish a partial configuration.
+	[ ! -L "$RUN_DIR" ] && mkdir -p "$RUN_DIR" && chmod 0700 "$RUN_DIR" || return 1
+	tmp="$(mktemp "$RUN_DIR/sip.conf.XXXXXX")" || return 1
+	(
+		printf 'local_ip=%s\nbind_ifname=%s\n' "$resolved_ip" "$resolved_dev" || exit 1
+		for key in local_port server server_port backup_server backup_server_port \
+			outbound_proxy outbound_proxy_port strict_port user_agent \
+			p_preferred_identity telephone_event_pt immediate \
+			domain username auth_username password expires rtp_port codec ac_profile \
+			dial_tone digit_timeout max_digits keepalive symmetric_rtp verbose; do
+			config_get value main "$key" ''
+			[ -n "$value" ] || continue
+			case "$value" in
+				*"
+"*|*"$(printf '\r')"*) exit 1 ;;
+			esac
+			printf '%s=%s\n' "$key" "$value" || exit 1
+		done
+	) > "$tmp" && chmod 0600 "$tmp" && mv -f "$tmp" "$RUNTIME_CONF" || {
+		rm -f "$tmp"
+		logger -t rtl9617c-fxs-sip "Cannot generate runtime config"
+		return 1
+	}
+
+	procd_open_instance
+	procd_set_param command "$BIN" -C "$RUNTIME_CONF"
+	procd_set_param stdout 1
+	procd_set_param stderr 1
+	procd_set_param respawn 3600 5 5
+	procd_set_param file "/etc/config/$CONF" "$RUNTIME_CONF"
+	procd_close_instance
+}
+
+stop_service() {
+	rm -f "$RUN_DIR/sip_status.json" "$RUN_DIR/sip_status.json.tmp" "$RUNTIME_CONF"
+	if [ -d /sys/class/fxs/fxs0 ] && ! pidof fxs-h248d >/dev/null 2>&1 && ! pidof fxs-v90d >/dev/null 2>&1; then
+		echo 0 > /sys/class/fxs/fxs0/ring 2>/dev/null || true
+		echo off > /sys/class/fxs/fxs0/tone 2>/dev/null || true
+		echo standby > /sys/class/fxs/fxs0/state 2>/dev/null || true
+		echo 1 > /sys/class/fxs/fxs0/auto_mode 2>/dev/null || true
+	fi
+}
+
+service_triggers() {
+	local iface
+	config_load "$CONF"
+	config_get iface main interface 'voip'
+	procd_add_reload_trigger "$CONF"
+	[ -n "$iface" ] && procd_add_reload_interface_trigger "$iface"
+}
