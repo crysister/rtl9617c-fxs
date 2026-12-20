@@ -189,7 +189,8 @@ static void setup(void)
 
 static const char audio[] = "v=0\r\nc=IN IP4 10.0.0.2\r\nm=audio 6000 RTP/AVP 0\r\n";
 
-static void respond(const char *packet, int code, const char *headers, const char *body)
+static void send_response(const char *packet, int code, const char *headers,
+			  const char *body, const char *contact)
 {
 	char via[256], from[256], to[256], id[256], cseq[128], msg[SIP_PACKET];
 	CHECK(!sip_header_get(packet, "via", via, sizeof(via)));
@@ -198,11 +199,23 @@ static void respond(const char *packet, int code, const char *headers, const cha
 	CHECK(!sip_header_get(packet, "call-id", id, sizeof(id)));
 	CHECK(!sip_header_get(packet, "cseq", cseq, sizeof(cseq)));
 	snprintf(msg, sizeof(msg), "SIP/2.0 %d Status\r\nVia: %s\r\nFrom: %s\r\n"
-		"To: %s;tag=callee\r\nCall-ID: %s\r\nCSeq: %s\r\n%s"
-		"Contact: <sip:callee@10.0.0.2>\r\nContent-Type: application/sdp\r\n"
+		"To: %s;tag=callee\r\nCall-ID: %s\r\nCSeq: %s\r\n%s%s"
+		"Content-Type: application/sdp\r\n"
 		"Content-Length: %zu\r\n\r\n%s", code, via, from, to, id, cseq, headers,
-		strlen(body), body);
+		contact, strlen(body), body);
 	ua_receive(&u, msg);
+}
+
+static void respond(const char *packet, int code, const char *headers, const char *body)
+{
+	send_response(packet, code, headers, body,
+		      "Contact: <sip:callee@10.0.0.2>\r\n");
+}
+
+static void respond_no_contact(const char *packet, int code, const char *headers,
+			       const char *body)
+{
+	send_response(packet, code, headers, body, "");
 }
 
 static void test_outgoing(void)
@@ -241,6 +254,28 @@ static void test_outgoing(void)
 	CHECK(u.state == IDLE && strstr(last, "BYE sip:callee@10.0.0.2 ") == last);
 	ua_shutdown(&u);
 	CHECK(strstr(last, "Expires: 0\r\n"));
+}
+
+static void test_outgoing_missing_contact(void)
+{
+	setup();
+	respond(last, 200, "Expires: 300\r\n", "");
+	CHECK(u.registrations == 1);
+	ua_hook(&u, true);
+	ua_digit(&u, '1');
+	ua_digit(&u, '2');
+	ua_digit(&u, '#');
+	CHECK(u.state == CALLING && strstr(last, "INVITE sip:12@ims.example ") == last);
+	respond_no_contact(u.invite.packet, 180, "", "");
+	CHECK(u.state == CALLING && u.call.provisional);
+	respond_no_contact(u.invite.packet, 200,
+			   "Record-Route: <sip:10.0.0.9;lr>\r\n", audio);
+	CHECK(u.state == ACTIVE && u.call.media.pcmu);
+	CHECK(strstr(last, "ACK sip:12@ims.example ") == last);
+	CHECK(!strstr(last, "Route:"));
+	ua_hook(&u, false);
+	CHECK(u.state == IDLE && strstr(last, "BYE sip:12@ims.example ") == last);
+	CHECK(!strstr(last, "Route:"));
 }
 
 static void test_cancel(void)
@@ -564,6 +599,7 @@ int main(void)
 	test_headers();
 	test_sdp();
 	test_outgoing();
+	test_outgoing_missing_contact();
 	test_cancel();
 	test_incoming();
 	test_caller_id();

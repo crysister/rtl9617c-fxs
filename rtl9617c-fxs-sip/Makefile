@@ -2,7 +2,7 @@ include $(TOPDIR)/rules.mk
 
 PKG_NAME:=rtl9617c-fxs-sip
 PKG_VERSION:=1.0.0
-PKG_RELEASE:=4
+PKG_RELEASE:=5
 # Resolve the feed symlink even when only the SIP package is selected.
 VOICE_SRC:=$(realpath $(CURDIR))/../rtl9617c-fxs-h248/src
 PKG_FILE_DEPENDS:=$(VOICE_SRC)/fxs_media.c $(VOICE_SRC)/fxs_media.h \
