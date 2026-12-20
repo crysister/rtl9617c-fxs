@@ -1608,12 +1608,14 @@ static void fxs_cadence_locked(struct rtl9617c_fxs *fxs)
 		fxs_apply_hw_state_locked(fxs, FXS_ST_RING);
 	} else if (fxs->cid.len) {
 		/* Si3219x standby already selects forward on-hook transmission.
-		 * The other codecs need ACTIVE for the PCM path during this gap. */
+		 * The other codecs need ACTIVE for the PCM path during this gap.
+		 * Switch line state before arming playback so Le964x's 45 ms
+		 * ring-exit settle delay does not eat into CID_LEAD_SAMPLES. */
+		fxs_apply_hw_state_locked(fxs, fxs->slic_type == FXS_SLIC_SI3219X ?
+					  FXS_ST_STANDBY : FXS_ST_ACTIVE);
 		spin_lock_irqsave(&fxs->pcm_lock, flags);
 		fxs->cid.playing = true;
 		spin_unlock_irqrestore(&fxs->pcm_lock, flags);
-		fxs_apply_hw_state_locked(fxs, fxs->slic_type == FXS_SLIC_SI3219X ?
-					  FXS_ST_STANDBY : FXS_ST_ACTIVE);
 	} else {
 		fxs_apply_hw_state_locked(fxs, FXS_ST_STANDBY);
 	}
