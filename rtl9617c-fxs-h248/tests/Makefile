@@ -18,5 +18,5 @@ check: compile-check
 compile-check:
 	@tmpdir=$$(mktemp -d); trap 'rm -rf "$$tmpdir"' EXIT; \
 	$(CC) $(CFLAGS_COMMON) -pthread -I../src \
-		../src/fxs-h248d.c ../src/megaco.c ../src/dtmf.c ../src/g711.c \
+		../src/fxs-h248d.c ../src/fxs_media.c ../src/megaco.c ../src/dtmf.c ../src/g711.c \
 		-lm -o "$$tmpdir/fxs-h248d"

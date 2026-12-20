@@ -78,6 +78,10 @@ start_service() {
 	[ "$enabled" -eq 1 ] || return 0
 
 	# Mutual exclusion with optional H.248 voice daemon on /dev/fxs0
+	if pidof fxs-sipd >/dev/null 2>&1; then
+		logger -t rtl9617c-fxs-v90d "fxs-sipd is currently active on /dev/fxs0"
+		return 1
+	fi
 	if pidof fxs-h248d >/dev/null 2>&1; then
 		logger -t rtl9617c-fxs-v90d "Refusing to start: fxs-h248d is currently active on /dev/fxs0"
 		return 1
@@ -175,7 +179,7 @@ start_service() {
 }
 
 stop_service() {
-	if [ -d /sys/class/fxs/fxs0 ] && ! pidof fxs-h248d >/dev/null 2>&1; then
+	if [ -d /sys/class/fxs/fxs0 ] && ! pidof fxs-sipd >/dev/null 2>&1 && ! pidof fxs-h248d >/dev/null 2>&1; then
 		echo off > /sys/class/fxs/fxs0/tone 2>/dev/null || true
 		echo standby > /sys/class/fxs/fxs0/state 2>/dev/null || true
 		echo 1 > /sys/class/fxs/fxs0/auto_mode 2>/dev/null || true

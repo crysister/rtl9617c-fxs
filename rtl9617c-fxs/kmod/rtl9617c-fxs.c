@@ -54,6 +54,8 @@
 #include <sound/memalloc.h>
 #endif
 
+#include "fxs-cid.h"
+
 #define DRV_NAME		"rtl9617c-fxs"
 
 /* Taurus (RTL9617C) SoC global syscon offsets (base 0xf4320000) */
@@ -310,6 +312,7 @@ struct rtl9617c_fxs {
 	spinlock_t pcm_lock;
 	struct pcm_fifo rx_fifo;
 	struct pcm_fifo tx_fifo;
+	struct fxs_cid cid;
 	wait_queue_head_t rx_wq;
 	wait_queue_head_t tx_wq;
 	atomic_t open_count;
@@ -1301,7 +1304,9 @@ static enum hrtimer_restart fxs_pcm_timer_cb(struct hrtimer *timer)
 				s16 smp;
 				u16 mag;
 
-				if (got_alsa) {
+				if (fxs->cid.playing) {
+					smp = fxs_cid_sample(&fxs->cid, sine64_lut);
+				} else if (got_alsa) {
 					smp = tx_blk[k];
 				} else if (fifo_count(&fxs->tx_fifo) > 0) {
 					smp = fxs->tx_fifo.buf[fxs->tx_fifo.tail];
@@ -1545,6 +1550,75 @@ static inline void fxs_alsa_unregister(struct rtl9617c_fxs *fxs) {}
 
 /* ---------------- 20ms Hook, Ring Cadence & Fault Watchdog ---------------- */
 
+/* spi_lock serializes ring control. Only the PCM timer advances the
+ * waveform, under pcm_lock. No caller ID samples enter the voice FIFO. */
+static void fxs_cancel_cid_locked(struct rtl9617c_fxs *fxs)
+{
+	unsigned long flags;
+
+	spin_lock_irqsave(&fxs->pcm_lock, flags);
+	memset(&fxs->cid, 0, sizeof(fxs->cid));
+	spin_unlock_irqrestore(&fxs->pcm_lock, flags);
+}
+
+static void fxs_ring_locked(struct rtl9617c_fxs *fxs, enum fxs_ring_mode mode,
+			    const struct fxs_cid *cid)
+{
+	unsigned long flags;
+
+	fxs_cancel_cid_locked(fxs);
+	fxs->ring_mode = mode;
+	if (mode == FXS_RING_OFF) {
+		fxs_apply_hw_state_locked(fxs, fxs->hook_off ? FXS_ST_ACTIVE : FXS_ST_STANDBY);
+	} else if (!fxs->hook_off) {
+		if (cid) {
+			spin_lock_irqsave(&fxs->pcm_lock, flags);
+			fxs->cid = *cid;
+			spin_unlock_irqrestore(&fxs->pcm_lock, flags);
+		}
+		fxs->ring_phase_on = true;
+		fxs->ring_phase_jiffies = jiffies;
+		fxs_apply_hw_state_locked(fxs, FXS_ST_RING);
+	}
+}
+
+static void fxs_cadence_locked(struct rtl9617c_fxs *fxs)
+{
+	unsigned long now = jiffies, flags;
+	unsigned long dur = msecs_to_jiffies(fxs->ring_phase_on ? 1000 : 4000);
+
+	if (time_before(now, fxs->ring_phase_jiffies + dur)) {
+		if (!fxs->ring_phase_on && fxs->cid.len) {
+			bool done;
+
+			spin_lock_irqsave(&fxs->pcm_lock, flags);
+			done = !fxs->cid.playing;
+			spin_unlock_irqrestore(&fxs->pcm_lock, flags);
+			if (!done)
+				return;
+			fxs_cancel_cid_locked(fxs);
+			fxs_apply_hw_state_locked(fxs, FXS_ST_STANDBY);
+		}
+		return;
+	}
+	fxs->ring_phase_on = !fxs->ring_phase_on;
+	fxs->ring_phase_jiffies = now;
+	if (fxs->ring_phase_on) {
+		fxs_cancel_cid_locked(fxs);
+		fxs_apply_hw_state_locked(fxs, FXS_ST_RING);
+	} else if (fxs->cid.len) {
+		/* Si3219x standby already selects forward on-hook transmission.
+		 * The other codecs need ACTIVE for the PCM path during this gap. */
+		spin_lock_irqsave(&fxs->pcm_lock, flags);
+		fxs->cid.playing = true;
+		spin_unlock_irqrestore(&fxs->pcm_lock, flags);
+		fxs_apply_hw_state_locked(fxs, fxs->slic_type == FXS_SLIC_SI3219X ?
+					  FXS_ST_STANDBY : FXS_ST_ACTIVE);
+	} else {
+		fxs_apply_hw_state_locked(fxs, FXS_ST_STANDBY);
+	}
+}
+
 static void fxs_set_tone_internal(struct rtl9617c_fxs *fxs, enum fxs_tone_mode mode)
 {
 	unsigned long flags;
@@ -1578,6 +1652,13 @@ static void fxs_recover_after_pclk_loss_locked(struct rtl9617c_fxs *fxs)
 	hrtimer_cancel(&fxs->pcm_timer);
 	ssp0_dma_stop(fxs);
 	mutex_unlock(&fxs->timer_lock);
+
+	/* A partial frame cannot survive a PCM clock interruption. */
+	if (fxs->cid.len) {
+		fxs_cancel_cid_locked(fxs);
+		if (!fxs->ring_phase_on)
+			saved_state = FXS_ST_STANDBY;
+	}
 
 	if (fxs->slic_type == FXS_SLIC_SI3219X) {
 		fxs->ac_profile = saved_ac;
@@ -1723,6 +1804,7 @@ static void fxs_poll_work_fn(struct work_struct *work)
 					 "%s fault detected (IRQ3=0x%02x LF=0x%02x MSTR=0x%02x HVIC=0x%08x); disconnecting\n",
 					 fxs->chip_name, irq3, hw_lf, mstr, hvic);
 				fxs->ring_mode = FXS_RING_OFF;
+				fxs_cancel_cid_locked(fxs);
 				fxs_set_tone_internal(fxs, FXS_TONE_OFF);
 				fxs_apply_hw_state_locked(fxs, FXS_ST_DISCONNECT);
 			}
@@ -1755,6 +1837,7 @@ static void fxs_poll_work_fn(struct work_struct *work)
 			fxs->faults += fxs->dxs_fault_evt;
 			if (fxs->line_state != FXS_ST_DISCONNECT) {
 				fxs->ring_mode = FXS_RING_OFF;
+				fxs_cancel_cid_locked(fxs);
 				fxs_set_tone_internal(fxs, FXS_TONE_OFF);
 				fxs_apply_hw_state_locked(fxs, FXS_ST_DISCONNECT);
 			}
@@ -1782,6 +1865,7 @@ static void fxs_poll_work_fn(struct work_struct *work)
 					 "SLIC fault detected (SIG=%02x%02x%02x%02x STATE=%02x SWCTRL=%02x); disconnecting\n",
 					 sig[0], sig[1], sig[2], sig[3], hw_state, swctrl);
 				fxs->ring_mode = FXS_RING_OFF;
+				fxs_cancel_cid_locked(fxs);
 				fxs_set_tone_internal(fxs, FXS_TONE_OFF);
 				fxs_apply_hw_state_locked(fxs, FXS_ST_DISCONNECT);
 			}
@@ -1800,6 +1884,7 @@ static void fxs_poll_work_fn(struct work_struct *work)
 		if (new_hook) {
 			if (fxs->ring_mode != FXS_RING_OFF) {
 				fxs->ring_mode = FXS_RING_OFF;
+				fxs_cancel_cid_locked(fxs);
 				fxs_apply_hw_state_locked(fxs, FXS_ST_ACTIVE);
 			} else if (fxs->auto_mode && !fxs->loopback) {
 				fxs_apply_hw_state_locked(fxs, FXS_ST_ACTIVE);
@@ -1816,17 +1901,8 @@ static void fxs_poll_work_fn(struct work_struct *work)
 		fxs_update_led_locked(fxs);
 	}
 
-	if (fxs->ring_mode == FXS_RING_CADENCE && !fxs->hook_off) {
-		unsigned long now = jiffies;
-		unsigned long dur = fxs->ring_phase_on ? msecs_to_jiffies(1000) :
-							 msecs_to_jiffies(4000);
-		if (time_after_eq(now, fxs->ring_phase_jiffies + dur)) {
-			fxs->ring_phase_on = !fxs->ring_phase_on;
-			fxs->ring_phase_jiffies = now;
-			fxs_apply_hw_state_locked(fxs, fxs->ring_phase_on ?
-						  FXS_ST_RING : FXS_ST_STANDBY);
-		}
-	}
+	if (fxs->ring_mode == FXS_RING_CADENCE && !fxs->hook_off)
+		fxs_cadence_locked(fxs);
 
 out_resched:
 	mutex_unlock(&fxs->spi_lock);
@@ -2037,6 +2113,7 @@ static long fxs_cdev_ioctl(struct file *filp, unsigned int cmd, unsigned long ar
 			mutex_unlock(&fxs->spi_lock);
 			return -ENODEV;
 		}
+		fxs_cancel_cid_locked(fxs);
 		fxs->ring_mode = (val == FXS_ST_RING) ? FXS_RING_CONT : FXS_RING_OFF;
 		fxs_apply_hw_state_locked(fxs, (enum fxs_line_state)val);
 		mutex_unlock(&fxs->spi_lock);
@@ -2051,14 +2128,7 @@ static long fxs_cdev_ioctl(struct file *filp, unsigned int cmd, unsigned long ar
 			mutex_unlock(&fxs->spi_lock);
 			return -ENODEV;
 		}
-		fxs->ring_mode = (enum fxs_ring_mode)val;
-		if (val == FXS_RING_OFF) {
-			fxs_apply_hw_state_locked(fxs, fxs->hook_off ? FXS_ST_ACTIVE : FXS_ST_STANDBY);
-		} else if (!fxs->hook_off) {
-			fxs->ring_phase_on = true;
-			fxs->ring_phase_jiffies = jiffies;
-			fxs_apply_hw_state_locked(fxs, FXS_ST_RING);
-		}
+		fxs_ring_locked(fxs, val, NULL);
 		mutex_unlock(&fxs->spi_lock);
 		return 0;
 	case FXS_IOC_SET_TONE:
@@ -2232,6 +2302,7 @@ static ssize_t state_store(struct device *dev, struct device_attribute *attr,
 		return -EINVAL;
 
 	mutex_lock(&fxs->spi_lock);
+	fxs_cancel_cid_locked(fxs);
 	fxs->ring_mode = (st == FXS_ST_RING) ? FXS_RING_CONT : FXS_RING_OFF;
 	fxs_apply_hw_state_locked(fxs, st);
 	mutex_unlock(&fxs->spi_lock);
@@ -2309,18 +2380,26 @@ static ssize_t ring_store(struct device *dev, struct device_attribute *attr,
 		return -EINVAL;
 
 	mutex_lock(&fxs->spi_lock);
-	fxs->ring_mode = (enum fxs_ring_mode)val;
-	if (val == FXS_RING_OFF) {
-		fxs_apply_hw_state_locked(fxs, fxs->hook_off ? FXS_ST_ACTIVE : FXS_ST_STANDBY);
-	} else if (!fxs->hook_off) {
-		fxs->ring_phase_on = true;
-		fxs->ring_phase_jiffies = jiffies;
-		fxs_apply_hw_state_locked(fxs, FXS_ST_RING);
-	}
+	fxs_ring_locked(fxs, val, NULL);
 	mutex_unlock(&fxs->spi_lock);
 	return count;
 }
 static DEVICE_ATTR_RW(ring);
+
+static ssize_t ring_cid_store(struct device *dev, struct device_attribute *attr,
+			      const char *buf, size_t count)
+{
+	struct rtl9617c_fxs *fxs = dev_get_drvdata(dev);
+	struct fxs_cid cid = {};
+
+	if (!fxs_cid_prepare(&cid, buf, count))
+		return -EINVAL;
+	mutex_lock(&fxs->spi_lock);
+	fxs_ring_locked(fxs, FXS_RING_CADENCE, &cid);
+	mutex_unlock(&fxs->spi_lock);
+	return count;
+}
+static DEVICE_ATTR_WO(ring_cid);
 
 static ssize_t tone_show(struct device *dev, struct device_attribute *attr, char *buf)
 {
@@ -2446,6 +2525,7 @@ static struct attribute *fxs_attrs[] = {
 	&dev_attr_ac_profile.attr,
 	&dev_attr_highpass.attr,
 	&dev_attr_ring.attr,
+	&dev_attr_ring_cid.attr,
 	&dev_attr_tone.attr,
 	&dev_attr_dial_tone.attr,
 	&dev_attr_auto_mode.attr,

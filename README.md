@@ -76,9 +76,11 @@ flowchart LR
     KMOD --> LED["LED_FXS<br/>(fxs0 硬件触发器)"]
     CHR --> TOOLS["rtl9617c-fxs-tools<br/>fxs-bridge CLI & rpcd/ubus"]
     CHR -.->|"可选独立包<br/>纯 C11 零 Python"| H248["rtl9617c-fxs-h248<br/>fxs-h248d (RFC 3525 H.248)<br/>DTMF + G.711 RTP + 热插拔"]
+    CHR -.->|"SIP / UDP"| SIP["rtl9617c-fxs-sip<br/>fxs-sipd · Digest + G.711 RTP"]
     CHR -.->|"可选独立包<br/>默认不启用"| V90D["rtl9617c-fxs-v90d<br/>libv90modem + pppd proxyarp<br/>+ :8056 Web Audio 监听台"]
     TOOLS --> LUCI["luci-app-rtl9617c-fxs<br/>LuCI 统一管理与示波器界面"]
     H248 -.-> LUCI
+    SIP -.-> LUCI
     V90D -.-> LUCI
 ```
 
@@ -92,7 +94,8 @@ flowchart LR
 | :--- | :--- | :---: | :--- |
 | **`kmod-rtl9617c-fxs`** | `Kernel modules → Sound Support` | H10 / TYFZA1 启用 / H01 屏蔽 | 原生 ARM64 `Le9641`/`Le9643` ZSI 与 `PEF31001` PCM 驱动，导出 `/dev/fxs0`、ALSA `hw:0,0`、sysfs 与 `fxs0` LED 触发器 |
 | **`rtl9617c-fxs-tools`** | `Utilities` | H10 / TYFZA1 启用 / H01 屏蔽 | `fxs-bridge` 诊断工具（DTMF 监测 / 环回自检 / 回声 / TCP 原始音频桥接）及 `luci.rtl9617c-fxs` 后端 |
-| **`luci-app-rtl9617c-fxs`** | `LuCI → Applications` | H10 / TYFZA1 启用 / H01 屏蔽 | 全中文/英文 LuCI 管理界面（硬件诊断 + H.248 语音 + 56k 拨号三标签页，无硬件自动隐藏） |
+| **`luci-app-rtl9617c-fxs`** | `LuCI → Applications` | H10 / TYFZA1 启用 / H01 屏蔽 | 全中文/英文 LuCI 管理界面（硬件诊断 + SIP 语音 + H.248 语音 + 56k 拨号四标签页，无硬件自动隐藏） |
+| **`rtl9617c-fxs-sip`** | `Network` | **可选（默认关闭）** | 单线 SIP/UDP 电话 `fxs-sipd`，支持 Digest MD5、出站代理和 G.711 RTP |
 | **`rtl9617c-fxs-h248`** | `Network` | **可选（默认不启用）** | 轻量级纯 C11 H.248 / MEGACO（RFC 3525）运营商固话网关守护进程 `fxs-h248d`（零 Python 依赖、支持热插拔语音接口 IP 跟踪与主备 MGC 切换） |
 | **`rtl9617c-fxs-v90d`** | `Network` | **默认不勾选** | 可选复古 56k V.92/V.90 拨号 PPP 服务器 + `:8056` 实时 Web Audio 音频监听台 |
 
@@ -114,6 +117,21 @@ src-git rtl9617c https://github.com/crysister/rtl9617c-packages.git
 ```
 
 在 `make menuconfig` 中按需勾选 `kmod-rtl9617c-fxs`、`rtl9617c-fxs-tools`、`luci-app-rtl9617c-fxs`；如需直连运营商固话语音 VLAN，勾选 `Network → rtl9617c-fxs-h248`；如需体验复古 56k 拨号，再额外勾选 `Network → rtl9617c-fxs-v90d`（两者共享 `/dev/fxs0` 且自动互斥）。
+
+### 使用 SIP 电话（可选）
+
+在 `make menuconfig` 勾选 **Network → rtl9617c-fxs-sip**。编译时保留同级的 `rtl9617c-fxs-h248/src`，两个包共用其中的 FXS 线路控制、DTMF 收号和 RTP 音频线程。设备上只需安装你使用的语音服务。SIP、H.248 和 56k 拨号共用一条线路，请只启用一个。
+
+1. 在 LuCI 的 **SIP / IMS 语音** 页配置接口、主备服务器、域名、用户名和密码。域名默认使用主服务器，鉴权用户名默认使用用户名。配置出站代理后，主信令地址使用出站代理，备用服务器仍是备用下一跳。启动时独立解析主备地址，DNS 失败自动重试。注册超时或收到 5xx 后切换可用地址，切换保留已有通话的信令目标。
+2. 确认语音接口已取得地址后再启用。通过文件配置时使用 `/etc/config/rtl9617c_sip`（权限 0600），运行 `/etc/init.d/rtl9617c-fxs-sip restart`，在 `/var/run/rtl9617c-fxs/sip_status.json` 查看 `registered`、`active_ip` 和 `active_port`。
+3. `strict_port=1` 默认同时校验来源 IP 和端口。设为 0 时，接受主备服务器解析出的 IPv4 地址使用其他源端口，响应发回请求的来源。通话按键设置 `telephone_event_pt` 为 96 至 127 时协商 RFC 4733 发送，未协商成功回落为带内 DTMF，填 0 始终使用带内音频。
+4. 摘机拨号，按 `#` 或等末位超时（默认 4 秒）呼出。可按 `immediate` 配置立即送号的完整号码（竖线分隔），也可达到 `max_digits` 后自动呼出。立即送号留空可关闭该功能。验证拨号时请使用测试分机。
+
+支持单账号 IPv4 UDP、Digest MD5、G.711 PCMA/PCMU、183 早媒体、主叫侧 100rel/PRACK 和对端发起的 re-INVITE/UPDATE。仅支持一条音频流。使用受信任的语音网络，不支持 TLS、SRTP、IMS AKA。Linux 主机运行 `make -C rtl9617c-fxs-sip/tests check` 可执行协议测试及本地 UDP 主备切换测试。
+
+**来电显示**可在 **SIP / IMS 语音 → 话机来电显示** 选择 `cid_format`。默认 `sdmf`，也可选 `mdmf` 或 `off`。支持 Bell 202 的话机会在第一声和第二声铃之间收到一次日期和号码。测试时请等到第二声铃再摘机。日期使用设备本地时间。
+
+来电优先使用可信信令对端 `P-Asserted-Identity` 中的 `tel:` 号码，其次是 SIP 号码，最后回退到 `From`。匿名或要求隐私的来电隐藏号码。LuCI 和状态文件的 `caller_id` 保留国际号码的 `+`，话机只接收数字，超过 20 位时仅振铃。关闭话机来显不影响 LuCI。
 
 ### 2. 启用 H.248 / MEGACO 运营商固话语音（可选）
 1. 在 LuCI 打开 **网络 → FXS 电话口与拨号 → H.248 / MEGACO 语音**，填写运营商语音逻辑接口（如 `voip` 或 `pon0.43`）、主 MGC/SBC IP 与物理端点 ID（默认 `USER0010100`），勾选启用并点击 **保存并应用**（或命令行配置）：

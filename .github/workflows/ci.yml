@@ -23,6 +23,9 @@ jobs:
       - name: Run H.248 C11 unit tests (ASan + UBSan) and strict host compile
         run: make -C rtl9617c-fxs-h248/tests check
 
+      - name: Test SIP signalling (ASan + UBSan) and UDP registrar failover
+        run: make -C rtl9617c-fxs-sip/tests check
+
       - name: Run V.90 HTTP monitor CORS/DNS-rebinding security tests (ASan + UBSan)
         run: make -C rtl9617c-fxs-v90d/tests check
 
@@ -62,6 +65,8 @@ jobs:
           for s in \
             rtl9617c-fxs-h248/files/etc/init.d/rtl9617c-fxs-h248 \
             rtl9617c-fxs-h248/files/etc/hotplug.d/iface/90-rtl9617c-fxs-h248 \
+            rtl9617c-fxs-sip/files/etc/init.d/rtl9617c-fxs-sip \
+            rtl9617c-fxs-sip/files/etc/hotplug.d/iface/90-rtl9617c-fxs-sip \
             rtl9617c-fxs-v90d/files/etc/init.d/rtl9617c-fxs-v90d; do
             sh -n "$s"
           done

@@ -33,57 +33,13 @@
 #include <time.h>
 #include <unistd.h>
 
-#include "dtmf.h"
-#include "g711.h"
+#include "fxs_media.h"
 #include "megaco.h"
 
-#define FXS_DEFAULT_DEV         "/dev/fxs0"
-#define FXS_DEFAULT_SYS         "/sys/class/fxs/fxs0"
-#define FXS_RUN_DIR             "/var/run/rtl9617c-fxs"
-#define FXS_LOCK_PATH           FXS_RUN_DIR "/fxs0.lock"
+const char *const daemon_name = "fxs-h248d";
 #define FXS_STATUS_PATH         FXS_RUN_DIR "/h248_status.json"
-
-/* FXS driver UAPI (matches rtl9617c-fxs.c) */
-#define FXS_IOC_MAGIC           'F'
-#define FXS_IOC_GET_HOOK        _IOR(FXS_IOC_MAGIC, 1, int)
-#define FXS_IOC_SET_STATE       _IOW(FXS_IOC_MAGIC, 2, int)
-#define FXS_IOC_SET_RING        _IOW(FXS_IOC_MAGIC, 3, int)
-#define FXS_IOC_SET_TONE        _IOW(FXS_IOC_MAGIC, 4, int)
-#define FXS_IOC_SET_AC_PROFILE  _IOW(FXS_IOC_MAGIC, 6, int)
-
-enum fxs_line_state {
-	FXS_ST_DISCONNECT = 0,
-	FXS_ST_STANDBY    = 1,
-	FXS_ST_ACTIVE     = 2,
-	FXS_ST_POLREV     = 3,
-	FXS_ST_RING       = 4,
-};
-
-enum fxs_ac_profile {
-	FXS_AC_600R = 0,
-	FXS_AC_CN   = 1,
-	FXS_AC_RAW  = 2,
-};
-
-enum fxs_tone_mode {
-	FXS_TONE_OFF      = 0,
-	FXS_TONE_DIAL     = 1,
-	FXS_TONE_US_DIAL  = 2,
-	FXS_TONE_JP_DIAL  = 3,
-	FXS_TONE_BUSY     = 4,
-	FXS_TONE_RINGBACK = 5,
-	FXS_TONE_CED      = 6,
-	FXS_TONE_1KHZ     = 7,
-};
-
-#define PCM_FRAME_SAMPLES       160     /* 20 ms @ 8 kHz */
-#define PCM_FRAME_BYTES         320
-#define RTP_HDR_LEN             12
-#define JBUF_SLOTS              8       /* 160 ms bounded jitter cap */
 #define TX_CACHE_SIZE           16
 #define TX_CACHE_TTL_MS         30000
-#define DTMF_QUEUE_CAP          64
-#define MAX_DIAL_DIGITS         32
 #define UDP_BUF_SIZE            4096
 
 enum reg_state {
@@ -139,15 +95,11 @@ struct tx_cache_entry {
 	char       reply[1024];
 };
 
-struct jbuf_frame {
-	int16_t pcm[PCM_FRAME_SAMPLES];
-};
-
 struct h248_state {
 	struct h248_opts opt;
 
+	struct fxs_media media;
 	int              mgc_sock;
-	int              rtp_sock;
 	int              lock_fd;
 	int64_t          start_ms;
 
@@ -208,68 +160,7 @@ struct h248_state {
 	/* Transaction dedup cache */
 	struct tx_cache_entry tx_cache[TX_CACHE_SIZE];
 	size_t           tx_cache_next;
-
-	/* Shared audio/media state (guarded by audio_lock) */
-	pthread_mutex_t  audio_lock;
-	pthread_cond_t   audio_cond;
-	pthread_t        audio_tid;
-	bool             audio_thread_started;
-	bool             audio_want;
-	bool             audio_open;
-	bool             ring_active;
-	bool             rtp_active;
-	uint32_t         rtp_gen;
-	struct sockaddr_in rtp_peer;
-	char             peer_ip[MEGACO_IP_MAX];
-	uint16_t         peer_port;
-	enum g711_codec  rtp_codec;
-	bool             dtmf_enabled;
-	int              want_tone; /* FXS_TONE_* requested while /dev/fxs0 open */
-	bool             tone_dirty;
-
-	/* DTMF digit queue from audio thread -> main thread */
-	char             dtmf_q[DTMF_QUEUE_CAP];
-	size_t           dtmf_head;
-	size_t           dtmf_tail;
-
-	/* RTP stats */
-	uint64_t         rtp_tx;
-	uint64_t         rtp_rx;
-	uint64_t         rtp_drops;
-	uint64_t         rtp_bad_src;
 };
-
-static volatile sig_atomic_t g_stop = 0;
-
-static void on_sig(int sig)
-{
-	(void)sig;
-	g_stop = 1;
-}
-
-static int64_t now_mono_ms(void)
-{
-	struct timespec ts;
-	if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0)
-		return 0;
-	return (int64_t)ts.tv_sec * 1000LL + (int64_t)(ts.tv_nsec / 1000000L);
-}
-
-static void log_msg(const char *lvl, const char *fmt, ...)
-{
-	va_list ap;
-	fprintf(stderr, "fxs-h248d [%s] ", lvl);
-	va_start(ap, fmt);
-	vfprintf(stderr, fmt, ap);
-	va_end(ap);
-	fputc('\n', stderr);
-	fflush(stderr);
-}
-
-#define LOGI(...) log_msg("INFO", __VA_ARGS__)
-#define LOGW(...) log_msg("WARN", __VA_ARGS__)
-#define LOGE(...) log_msg("ERR",  __VA_ARGS__)
-#define LOGD(st, ...) do { if ((st)->opt.verbose) log_msg("DBG", __VA_ARGS__); } while (0)
 
 static bool safe_id_str(const char *s, size_t max_len)
 {
@@ -285,455 +176,6 @@ static bool safe_id_str(const char *s, size_t max_len)
 			return false;
 	}
 	return true;
-}
-
-static int ensure_dir_mode(const char *path, mode_t mode)
-{
-	struct stat st;
-	if (lstat(path, &st) == 0) {
-		if (S_ISDIR(st.st_mode)) {
-			(void)chmod(path, mode);
-			return 0;
-		}
-		return -1;
-	}
-	if (mkdir(path, mode) != 0 && errno != EEXIST)
-		return -1;
-	(void)chmod(path, mode);
-	return 0;
-}
-
-static int sysfs_write(const struct h248_state *st, const char *attr, const char *val)
-{
-	char path[256];
-	int r = snprintf(path, sizeof(path), "%s/%s", st->opt.fxs_sys, attr);
-	if (r <= 0 || (size_t)r >= sizeof(path))
-		return -1;
-	int fd = open(path, O_WRONLY | O_CLOEXEC);
-	if (fd < 0)
-		return -1;
-	ssize_t n = write(fd, val, strlen(val));
-	close(fd);
-	return (n >= 0) ? 0 : -1;
-}
-
-static int sysfs_read_hook(const struct h248_state *st)
-{
-	char path[256];
-	char buf[16];
-	int r = snprintf(path, sizeof(path), "%s/hook", st->opt.fxs_sys);
-	if (r <= 0 || (size_t)r >= sizeof(path))
-		return -1;
-	int fd = open(path, O_RDONLY | O_CLOEXEC);
-	if (fd < 0)
-		return -1;
-	ssize_t n = read(fd, buf, sizeof(buf) - 1);
-	close(fd);
-	if (n <= 0)
-		return -1;
-	buf[n] = '\0';
-	return (buf[0] == '1') ? 1 : 0;
-}
-
-static const char *tone_to_sysfs(int tone)
-{
-	switch (tone) {
-	case FXS_TONE_DIAL:     return "dial";
-	case FXS_TONE_US_DIAL:  return "us_dial";
-	case FXS_TONE_JP_DIAL:  return "jp_dial";
-	case FXS_TONE_BUSY:     return "busy";
-	case FXS_TONE_RINGBACK: return "ringback";
-	case FXS_TONE_CED:      return "ced";
-	case FXS_TONE_1KHZ:     return "1khz";
-	default:                return "off";
-	}
-}
-
-static void fxs_set_tone(struct h248_state *st, int tone)
-{
-	pthread_mutex_lock(&st->audio_lock);
-	st->want_tone = tone;
-	st->tone_dirty = true;
-	bool open_now = st->audio_want;
-	pthread_mutex_unlock(&st->audio_lock);
-
-	if (!open_now)
-		(void)sysfs_write(st, "tone", tone_to_sysfs(tone));
-}
-
-static void fxs_set_ring(struct h248_state *st, bool on)
-{
-	pthread_mutex_lock(&st->audio_lock);
-	st->ring_active = on;
-	if (on && !st->audio_want && st->audio_open) {
-		/* Wait briefly for audio thread teardown to finish closing /dev/fxs0
-		 * so its final STANDBY ioctl cannot race with and cancel incoming ring. */
-		struct timespec ts;
-		clock_gettime(CLOCK_MONOTONIC, &ts);
-		ts.tv_nsec += 100000000L;
-		if (ts.tv_nsec >= 1000000000L) {
-			ts.tv_sec++;
-			ts.tv_nsec -= 1000000000L;
-		}
-		while (st->audio_open && !st->audio_want && !g_stop) {
-			if (pthread_cond_timedwait(&st->audio_cond, &st->audio_lock, &ts) == ETIMEDOUT)
-				break;
-		}
-	}
-	pthread_mutex_unlock(&st->audio_lock);
-
-	(void)sysfs_write(st, "ring", on ? "1" : "0");
-}
-
-static void dtmf_queue_push(struct h248_state *st, char digit)
-{
-	size_t next = (st->dtmf_head + 1) % DTMF_QUEUE_CAP;
-	if (next != st->dtmf_tail) {
-		st->dtmf_q[st->dtmf_head] = digit;
-		st->dtmf_head = next;
-	}
-}
-
-static char dtmf_queue_pop(struct h248_state *st)
-{
-	char d = 0;
-	pthread_mutex_lock(&st->audio_lock);
-	if (st->dtmf_tail != st->dtmf_head) {
-		d = st->dtmf_q[st->dtmf_tail];
-		st->dtmf_tail = (st->dtmf_tail + 1) % DTMF_QUEUE_CAP;
-	}
-	pthread_mutex_unlock(&st->audio_lock);
-	return d;
-}
-
-static void dtmf_queue_clear(struct h248_state *st)
-{
-	pthread_mutex_lock(&st->audio_lock);
-	st->dtmf_head = st->dtmf_tail = 0;
-	pthread_mutex_unlock(&st->audio_lock);
-}
-
-/* Read exact N bytes from /dev/fxs0 with poll timeout so stop/on-hook exits promptly */
-static ssize_t fxs_read_frame(int fd, int16_t *pcm, struct h248_state *st)
-{
-	uint8_t *dst = (uint8_t *)pcm;
-	size_t got = 0;
-
-	while (got < PCM_FRAME_BYTES && !g_stop) {
-		pthread_mutex_lock(&st->audio_lock);
-		bool want = st->audio_want;
-		pthread_mutex_unlock(&st->audio_lock);
-		if (!want)
-			return 0;
-
-		struct pollfd pfd = { .fd = fd, .events = POLLIN };
-		int pr = poll(&pfd, 1, 40);
-		if (pr < 0) {
-			if (errno == EINTR)
-				continue;
-			return -1;
-		}
-		if (pr == 0)
-			continue;
-		if (pfd.revents & (POLLERR | POLLHUP | POLLNVAL))
-			return -1;
-
-		ssize_t n = read(fd, dst + got, PCM_FRAME_BYTES - got);
-		if (n < 0) {
-			if (errno == EINTR || errno == EAGAIN)
-				continue;
-			return -1;
-		}
-		if (n == 0)
-			return 0;
-		got += (size_t)n;
-	}
-	return (got == PCM_FRAME_BYTES) ? (ssize_t)got : 0;
-}
-
-static void drain_rtp_socket(int sock)
-{
-	uint8_t tmp[512];
-	for (unsigned int i = 0; i < 128; i++) {
-		if (recv(sock, tmp, sizeof(tmp), MSG_DONTWAIT) <= 0)
-			break;
-	}
-}
-
-static void *audio_thread_main(void *arg)
-{
-	struct h248_state *st = (struct h248_state *)arg;
-	struct jbuf_frame jbuf[JBUF_SLOTS];
-	size_t jb_head = 0, jb_tail = 0, jb_count = 0;
-	struct dtmf_detector dtmf;
-	uint16_t rtp_seq = (uint16_t)(getpid() ^ (unsigned)time(NULL));
-	uint32_t rtp_ts = 0;
-	uint32_t rtp_ssrc = ((uint32_t)getpid() << 16) ^ (uint32_t)time(NULL) ^ 0x5A3C9617u;
-	uint32_t last_rtp_gen = 0;
-	int fxs_fd = -1;
-	bool tone_cleared_for_rtp = false;
-
-	dtmf_reset(&dtmf);
-
-	while (!g_stop) {
-		pthread_mutex_lock(&st->audio_lock);
-		while (!g_stop && !st->audio_want) {
-			struct timespec ts;
-			clock_gettime(CLOCK_MONOTONIC, &ts);
-			ts.tv_nsec += 100000000L;
-			if (ts.tv_nsec >= 1000000000L) {
-				ts.tv_sec++;
-				ts.tv_nsec -= 1000000000L;
-			}
-			(void)pthread_cond_timedwait(&st->audio_cond, &st->audio_lock, &ts);
-		}
-		bool want = st->audio_want;
-		pthread_mutex_unlock(&st->audio_lock);
-
-		if (g_stop || !want)
-			continue;
-
-		fxs_fd = open(st->opt.fxs_dev, O_RDWR | O_CLOEXEC);
-		if (fxs_fd < 0) {
-			LOGE("Cannot open %s: %s", st->opt.fxs_dev, strerror(errno));
-			usleep(100000);
-			continue;
-		}
-		pthread_mutex_lock(&st->audio_lock);
-		st->audio_open = true;
-		pthread_mutex_unlock(&st->audio_lock);
-
-		int active = FXS_ST_ACTIVE;
-		(void)ioctl(fxs_fd, FXS_IOC_SET_STATE, &active);
-
-		dtmf_reset(&dtmf);
-		jb_head = jb_tail = jb_count = 0;
-		tone_cleared_for_rtp = false;
-
-		while (!g_stop) {
-			pthread_mutex_lock(&st->audio_lock);
-			want = st->audio_want;
-			bool rtp_on = st->rtp_active;
-			uint32_t rgen = st->rtp_gen;
-			struct sockaddr_in peer = st->rtp_peer;
-			enum g711_codec codec = st->rtp_codec;
-			bool dtmf_on = st->dtmf_enabled;
-			int req_tone = st->want_tone;
-			bool tdirty = st->tone_dirty;
-			st->tone_dirty = false;
-			pthread_mutex_unlock(&st->audio_lock);
-
-			if (!want)
-				break;
-
-			if (tdirty && !rtp_on) {
-				(void)ioctl(fxs_fd, FXS_IOC_SET_TONE, &req_tone);
-			}
-
-			if (rtp_on && rgen != last_rtp_gen) {
-				last_rtp_gen = rgen;
-				jb_head = jb_tail = jb_count = 0;
-				drain_rtp_socket(st->rtp_sock);
-				tone_cleared_for_rtp = false;
-			}
-
-			if (rtp_on && !tone_cleared_for_rtp) {
-				int off = FXS_TONE_OFF;
-				(void)ioctl(fxs_fd, FXS_IOC_SET_TONE, &off);
-				tone_cleared_for_rtp = true;
-			}
-
-			/* Paced by 8 kHz hardware clock: exactly 160 samples = 20 ms */
-			int16_t rx_pcm[PCM_FRAME_SAMPLES];
-			ssize_t r = fxs_read_frame(fxs_fd, rx_pcm, st);
-			if (r <= 0) {
-				if (r < 0)
-					LOGW("FXS PCM read error: %s", strerror(errno));
-				break;
-			}
-
-			if (!rtp_on) {
-				/* Pre-media dialing phase: detect DTMF in-process */
-				if (dtmf_on) {
-					char d = dtmf_feed(&dtmf, rx_pcm, PCM_FRAME_SAMPLES);
-					if (d) {
-						int off = FXS_TONE_OFF;
-						(void)ioctl(fxs_fd, FXS_IOC_SET_TONE, &off);
-						pthread_mutex_lock(&st->audio_lock);
-						st->want_tone = FXS_TONE_OFF;
-						dtmf_queue_push(st, d);
-						pthread_mutex_unlock(&st->audio_lock);
-					}
-				}
-				/* Discard any stray RTP packets while idle */
-				drain_rtp_socket(st->rtp_sock);
-				continue;
-			}
-
-			/* Active RTP TX: encode 160 samples -> 172-byte RFC 3550 RTP v2 packet */
-			uint8_t pkt[RTP_HDR_LEN + PCM_FRAME_SAMPLES];
-			pkt[0] = 0x80; /* V=2, P=0, X=0, CC=0 */
-			pkt[1] = (uint8_t)(codec == G711_PCMU ? 0 : 8);
-			pkt[2] = (uint8_t)(rtp_seq >> 8);
-			pkt[3] = (uint8_t)(rtp_seq & 0xff);
-			pkt[4] = (uint8_t)(rtp_ts >> 24);
-			pkt[5] = (uint8_t)((rtp_ts >> 16) & 0xff);
-			pkt[6] = (uint8_t)((rtp_ts >> 8) & 0xff);
-			pkt[7] = (uint8_t)(rtp_ts & 0xff);
-			pkt[8] = (uint8_t)(rtp_ssrc >> 24);
-			pkt[9] = (uint8_t)((rtp_ssrc >> 16) & 0xff);
-			pkt[10] = (uint8_t)((rtp_ssrc >> 8) & 0xff);
-			pkt[11] = (uint8_t)(rtp_ssrc & 0xff);
-
-			g711_encode_buf(codec, rx_pcm, pkt + RTP_HDR_LEN, PCM_FRAME_SAMPLES);
-			if (peer.sin_addr.s_addr != 0 && peer.sin_port != 0) {
-				if (sendto(st->rtp_sock, pkt, sizeof(pkt), 0,
-					   (const struct sockaddr *)&peer, sizeof(peer)) > 0) {
-					pthread_mutex_lock(&st->audio_lock);
-					st->rtp_tx++;
-					pthread_mutex_unlock(&st->audio_lock);
-				}
-			}
-			rtp_seq++;
-			rtp_ts += PCM_FRAME_SAMPLES;
-
-			/* Active RTP RX: bounded per-tick drain with strict peer IP/port & RFC 3550 validation */
-			uint64_t bad_src_batch = 0;
-			uint64_t rx_batch = 0;
-			uint64_t drop_batch = 0;
-			for (unsigned int pkts = 0; pkts < 64; pkts++) {
-				uint8_t rbuf[512];
-				struct sockaddr_in from;
-				socklen_t flen = sizeof(from);
-				ssize_t n = recvfrom(st->rtp_sock, rbuf, sizeof(rbuf), MSG_DONTWAIT,
-						     (struct sockaddr *)&from, &flen);
-				if (n <= 0)
-					break;
-
-				/* Strict peer IP check; port check with optional symmetric-NAT learning */
-				if (from.sin_addr.s_addr != peer.sin_addr.s_addr ||
-				    (!st->opt.symmetric_rtp && from.sin_port != peer.sin_port)) {
-					bad_src_batch++;
-					continue;
-				}
-
-				if (n < RTP_HDR_LEN)
-					continue;
-				if ((rbuf[0] >> 6) != 2)
-					continue;
-				size_t cc = (size_t)(rbuf[0] & 0x0f);
-				size_t hdr = RTP_HDR_LEN + cc * 4;
-				if ((size_t)n < hdr)
-					continue;
-				if (rbuf[0] & 0x10) {
-					if ((size_t)n < hdr + 4)
-						continue;
-					size_t ext_w = ((size_t)rbuf[hdr + 2] << 8) | rbuf[hdr + 3];
-					hdr += 4 + ext_w * 4;
-					if ((size_t)n < hdr)
-						continue;
-				}
-				size_t end = (size_t)n;
-				if (rbuf[0] & 0x20) {
-					size_t pad = rbuf[end - 1];
-					if (pad == 0 || end - hdr < pad)
-						continue;
-					end -= pad;
-				}
-				uint8_t pt = rbuf[1] & 0x7f;
-				if (pt != 8 && pt != 0)
-					continue; /* Ignore CN (13), RFC2833 (101), etc. */
-
-				size_t plen = end - hdr;
-				if (plen < PCM_FRAME_SAMPLES)
-					continue;
-
-				/* Only learn symmetric RTP port after validating RFC 3550 G.711 packet */
-				if (st->opt.symmetric_rtp && from.sin_port != peer.sin_port && from.sin_port != 0) {
-					peer.sin_port = from.sin_port;
-					pthread_mutex_lock(&st->audio_lock);
-					if (st->rtp_gen == rgen) {
-						st->rtp_peer.sin_port = from.sin_port;
-						st->peer_port = ntohs(from.sin_port);
-					}
-					pthread_mutex_unlock(&st->audio_lock);
-				}
-
-				enum g711_codec rx_c = (pt == 0) ? G711_PCMU : G711_PCMA;
-				/* Support 20ms (160B) or 40ms (320B) peer packets */
-				for (size_t off_b = 0; off_b + PCM_FRAME_SAMPLES <= plen; off_b += PCM_FRAME_SAMPLES) {
-					if (jb_count == JBUF_SLOTS) {
-						/* Bounded latency: drop oldest frame on overflow */
-						jb_tail = (jb_tail + 1) % JBUF_SLOTS;
-						jb_count--;
-						drop_batch++;
-					}
-					g711_decode_buf(rx_c, rbuf + hdr + off_b,
-							jbuf[jb_head].pcm, PCM_FRAME_SAMPLES);
-					jb_head = (jb_head + 1) % JBUF_SLOTS;
-					jb_count++;
-				}
-				rx_batch++;
-			}
-			if (bad_src_batch || rx_batch || drop_batch) {
-				pthread_mutex_lock(&st->audio_lock);
-				st->rtp_bad_src += bad_src_batch;
-				st->rtp_rx += rx_batch;
-				st->rtp_drops += drop_batch;
-				pthread_mutex_unlock(&st->audio_lock);
-			}
-
-			/* Play exactly 20 ms to /dev/fxs0 (decoded RTP or comfort silence) */
-			int16_t tx_pcm[PCM_FRAME_SAMPLES];
-			if (jb_count > 0) {
-				memcpy(tx_pcm, jbuf[jb_tail].pcm, sizeof(tx_pcm));
-				jb_tail = (jb_tail + 1) % JBUF_SLOTS;
-				jb_count--;
-			} else {
-				memset(tx_pcm, 0, sizeof(tx_pcm));
-			}
-			ssize_t wn = write(fxs_fd, tx_pcm, sizeof(tx_pcm));
-			if (wn < 0 && errno != EINTR && errno != EAGAIN) {
-				LOGW("FXS PCM write error: %s", strerror(errno));
-				break;
-			}
-		}
-
-		/* Cleanly stop tones & put SLIC back to standby (unless incoming ring took over) */
-		int off = FXS_TONE_OFF;
-		int stby = FXS_ST_STANDBY;
-		pthread_mutex_lock(&st->audio_lock);
-		bool set_standby = (!st->ring_active && !st->audio_want);
-		pthread_mutex_unlock(&st->audio_lock);
-		(void)ioctl(fxs_fd, FXS_IOC_SET_TONE, &off);
-		if (set_standby)
-			(void)ioctl(fxs_fd, FXS_IOC_SET_STATE, &stby);
-		close(fxs_fd);
-		fxs_fd = -1;
-		pthread_mutex_lock(&st->audio_lock);
-		st->audio_open = false;
-		pthread_cond_broadcast(&st->audio_cond);
-		pthread_mutex_unlock(&st->audio_lock);
-	}
-
-	return NULL;
-}
-
-static void json_escape(FILE *f, const char *s)
-{
-	fputc('"', f);
-	if (s) {
-		for (; *s; s++) {
-			unsigned char c = (unsigned char)*s;
-			if (c == '"' || c == '\\') {
-				fputc('\\', f);
-				fputc((char)c, f);
-			} else if (c >= 0x20 && c < 0x7f) {
-				fputc((char)c, f);
-			}
-		}
-	}
-	fputc('"', f);
 }
 
 static void write_status_json(struct h248_state *st)
@@ -756,16 +198,16 @@ static void write_status_json(struct h248_state *st)
 			     (st->call == CALL_RINGING) ? "ringing" :
 			     (st->call == CALL_DIALING) ? "dialing" : "idle";
 
-	pthread_mutex_lock(&st->audio_lock);
-	uint64_t rtx = st->rtp_tx;
-	uint64_t rrx = st->rtp_rx;
-	uint64_t rdr = st->rtp_drops;
-	uint64_t rbs = st->rtp_bad_src;
-	char peer_ip[MEGACO_IP_MAX];
-	memcpy(peer_ip, st->peer_ip, sizeof(peer_ip));
-	uint16_t peer_port = st->peer_port;
-	enum g711_codec codec = st->rtp_codec;
-	pthread_mutex_unlock(&st->audio_lock);
+	pthread_mutex_lock(&st->media.audio_lock);
+	uint64_t rtx = st->media.rtp_tx;
+	uint64_t rrx = st->media.rtp_rx;
+	uint64_t rdr = st->media.rtp_drops;
+	uint64_t rbs = st->media.rtp_bad_src;
+	char peer_ip[INET_ADDRSTRLEN];
+	memcpy(peer_ip, st->media.peer_ip, sizeof(peer_ip));
+	uint16_t peer_port = st->media.peer_port;
+	enum g711_codec codec = st->media.rtp_codec;
+	pthread_mutex_unlock(&st->media.audio_lock);
 
 	int64_t now = now_mono_ms();
 	long uptime = (long)((now - st->start_ms) / 1000LL);
@@ -899,79 +341,18 @@ static const struct tx_cache_entry *tx_cache_find(const struct h248_state *st,
 	return NULL;
 }
 
-static bool is_valid_rtp_peer_ip(const struct h248_state *st, const struct in_addr *addr)
-{
-	uint32_t ip = ntohl(addr->s_addr);
-	uint8_t a = (uint8_t)(ip >> 24);
-	uint8_t b = (uint8_t)((ip >> 16) & 0xffu);
-
-	/* Reject 0.0.0.0/8, loopback 127.0.0.0/8, link-local 169.254.0.0/16,
-	 * multicast 224.0.0.0/4, reserved/broadcast 240.0.0.0/4. */
-	if (a == 0 || a == 127 || a >= 224)
-		return false;
-	if (a == 169 && b == 254)
-		return false;
-
-	struct in_addr local;
-	if (inet_pton(AF_INET, st->opt.local_ip, &local) == 1 &&
-	    local.s_addr == addr->s_addr)
-		return false;
-
-	return true;
-}
-
-static void media_set_rtp_peer(struct h248_state *st, const char *ip, uint16_t port,
-			       enum g711_codec codec)
-{
-	struct sockaddr_in peer;
-	memset(&peer, 0, sizeof(peer));
-	peer.sin_family = AF_INET;
-	peer.sin_port = htons(port);
-	if (port == 0 || inet_pton(AF_INET, ip, &peer.sin_addr) != 1 ||
-	    !is_valid_rtp_peer_ip(st, &peer.sin_addr)) {
-		LOGW("Rejected invalid/disallowed RTP peer %s:%u in SDP",
-		     ip ? ip : "(null)", (unsigned)port);
-		return;
-	}
-
-	pthread_mutex_lock(&st->audio_lock);
-	st->rtp_peer = peer;
-	snprintf(st->peer_ip, sizeof(st->peer_ip), "%s", ip);
-	st->peer_port = port;
-	st->rtp_codec = codec;
-	st->rtp_active = true;
-	st->dtmf_enabled = false;
-	st->rtp_gen++;
-	pthread_cond_signal(&st->audio_cond);
-	pthread_mutex_unlock(&st->audio_lock);
-
-	LOGI("RTP media active: %s:%u <-> %s:%u (%s)",
-	     st->opt.local_ip, (unsigned)st->opt.rtp_port,
-	     ip, (unsigned)port, codec == G711_PCMU ? "PCMU" : "PCMA");
-}
-
-static void media_stop_rtp(struct h248_state *st)
-{
-	pthread_mutex_lock(&st->audio_lock);
-	st->rtp_active = false;
-	st->peer_ip[0] = '\0';
-	st->peer_port = 0;
-	memset(&st->rtp_peer, 0, sizeof(st->rtp_peer));
-	pthread_mutex_unlock(&st->audio_lock);
-}
-
 static void clear_call_state(struct h248_state *st)
 {
-	media_stop_rtp(st);
-	fxs_set_ring(st, false);
-	fxs_set_tone(st, FXS_TONE_OFF);
+	media_stop_rtp(&st->media);
+	fxs_set_ring(&st->media, false);
+	fxs_set_tone(&st->media, FXS_TONE_OFF);
 	st->ctx_id = 0;
 	st->rtp_term[0] = '\0';
 	st->caller_id[0] = '\0';
 	st->dial_len = 0;
 	st->dial_buf[0] = '\0';
 	st->call = CALL_IDLE;
-	dtmf_queue_clear(st);
+	dtmf_queue_clear(&st->media);
 }
 
 static void send_register_root(struct h248_state *st)
@@ -1062,9 +443,7 @@ static void send_notify_digits(struct h248_state *st)
 
 	st->dial_len = 0;
 	st->dial_buf[0] = '\0';
-	pthread_mutex_lock(&st->audio_lock);
-	st->dtmf_enabled = false;
-	pthread_mutex_unlock(&st->audio_lock);
+	fxs_detect_digits(&st->media, false);
 }
 
 static void apply_armed_events(struct h248_state *st, const struct megaco_cmd *c)
@@ -1083,9 +462,7 @@ static void apply_armed_events(struct h248_state *st, const struct megaco_cmd *c
 	}
 	st->flash_armed = ((c->events_mask & MEGACO_EVT_AL_FL) != 0);
 	if (c->events_mask & MEGACO_EVT_DD_CE) {
-		pthread_mutex_lock(&st->audio_lock);
-		st->dtmf_enabled = true;
-		pthread_mutex_unlock(&st->audio_lock);
+		fxs_detect_digits(&st->media, true);
 	}
 }
 
@@ -1094,8 +471,8 @@ static void apply_signals(struct h248_state *st, const struct megaco_cmd *c)
 	if (!c->has_signals)
 		return;
 	if (c->signals_empty || c->signals_mask == 0) {
-		fxs_set_ring(st, false);
-		fxs_set_tone(st, FXS_TONE_OFF);
+		fxs_set_ring(&st->media, false);
+		fxs_set_tone(&st->media, FXS_TONE_OFF);
 		return;
 	}
 	if (c->signals_mask & MEGACO_SIG_RING) {
@@ -1103,23 +480,23 @@ static void apply_signals(struct h248_state *st, const struct megaco_cmd *c)
 			snprintf(st->caller_id, sizeof(st->caller_id), "%s", c->caller_id);
 		if (!st->hook_off) {
 			st->call = CALL_RINGING;
-			fxs_set_tone(st, FXS_TONE_OFF);
-			fxs_set_ring(st, true);
+			fxs_set_tone(&st->media, FXS_TONE_OFF);
+			fxs_set_ring(&st->media, true);
 			LOGI("Incoming call ringing (caller_id=%s)",
 			     st->caller_id[0] ? st->caller_id : "unknown");
 		}
 	} else if (c->signals_mask & MEGACO_SIG_DIAL) {
-		fxs_set_ring(st, false);
+		fxs_set_ring(&st->media, false);
 		if (st->hook_off && !st->dial_len)
-			fxs_set_tone(st, st->opt.dial_tone);
+			fxs_set_tone(&st->media, st->opt.dial_tone);
 	} else if (c->signals_mask & MEGACO_SIG_RINGBACK) {
-		fxs_set_ring(st, false);
+		fxs_set_ring(&st->media, false);
 		if (st->hook_off)
-			fxs_set_tone(st, FXS_TONE_RINGBACK);
+			fxs_set_tone(&st->media, FXS_TONE_RINGBACK);
 	} else if (c->signals_mask & MEGACO_SIG_BUSY) {
-		fxs_set_ring(st, false);
+		fxs_set_ring(&st->media, false);
 		if (st->hook_off)
-			fxs_set_tone(st, FXS_TONE_BUSY);
+			fxs_set_tone(&st->media, FXS_TONE_BUSY);
 	}
 }
 
@@ -1128,7 +505,7 @@ static bool validate_handoff_ip(const struct h248_state *st, const char *ip)
 	struct in_addr addr;
 	if (!ip || !ip[0] || inet_pton(AF_INET, ip, &addr) != 1)
 		return false;
-	return is_valid_rtp_peer_ip(st, &addr);
+	return is_valid_rtp_peer_ip(&st->media, &addr);
 }
 
 static void handle_request(struct h248_state *st, const struct megaco_msg *msg,
@@ -1227,7 +604,7 @@ static void handle_request(struct h248_state *st, const struct megaco_msg *msg,
 			if (is_eph && c->has_remote_sdp && c->remote_sdp.port > 0) {
 				if (st->hook_off)
 					st->call = CALL_ACTIVE;
-				media_set_rtp_peer(st, c->remote_sdp.ip,
+				media_set_rtp_peer(&st->media, c->remote_sdp.ip,
 						   c->remote_sdp.port, chosen);
 			}
 			LOGI("Context Add C=%u term=%s (tid=%u)",
@@ -1277,7 +654,7 @@ static void handle_request(struct h248_state *st, const struct megaco_msg *msg,
 
 				if (st->hook_off)
 					st->call = CALL_ACTIVE;
-				media_set_rtp_peer(st, c->remote_sdp.ip, c->remote_sdp.port, chosen);
+				media_set_rtp_peer(&st->media, c->remote_sdp.ip, c->remote_sdp.port, chosen);
 			} else if (c->type == MEGACO_CMD_SERVICE_CHANGE && c->has_sc) {
 				if (st->opt.allow_handoff &&
 				    c->sc_handoff_ip[0] &&
@@ -1475,19 +852,13 @@ static void handle_hook_change(struct h248_state *st, bool new_off)
 
 	if (new_off) {
 		LOGI("Handset OFF-HOOK (prev_call=%d, ctx=%u)", (int)st->call, st->ctx_id);
-		fxs_set_ring(st, false);
+		fxs_set_ring(&st->media, false);
 
-		pthread_mutex_lock(&st->audio_lock);
-		st->audio_want = true;
-		bool rtp_ready = st->rtp_active;
-		if (!rtp_ready)
-			st->dtmf_enabled = true;
-		pthread_cond_signal(&st->audio_cond);
-		pthread_mutex_unlock(&st->audio_lock);
+		bool rtp_ready = fxs_audio_want(&st->media, true, true);
 
 		if (st->call == CALL_RINGING || rtp_ready) {
 			st->call = CALL_ACTIVE;
-			fxs_set_tone(st, FXS_TONE_OFF);
+			fxs_set_tone(&st->media, FXS_TONE_OFF);
 		} else {
 			st->call = CALL_DIALING;
 			st->dial_len = 0;
@@ -1497,11 +868,7 @@ static void handle_hook_change(struct h248_state *st, bool new_off)
 		send_notify_hook(st, "al/of");
 	} else {
 		LOGI("Handset ON-HOOK (ctx=%u)", st->ctx_id);
-		pthread_mutex_lock(&st->audio_lock);
-		st->audio_want = false;
-		st->dtmf_enabled = false;
-		pthread_cond_signal(&st->audio_cond);
-		pthread_mutex_unlock(&st->audio_lock);
+		fxs_audio_want(&st->media, false, false);
 
 		send_notify_hook(st, "al/on");
 		clear_call_state(st);
@@ -1510,7 +877,7 @@ static void handle_hook_change(struct h248_state *st, bool new_off)
 
 static void poll_hook_and_digits(struct h248_state *st, int64_t now)
 {
-	int raw = sysfs_read_hook(st);
+	int raw = sysfs_read_hook(&st->media);
 	if (raw >= 0) {
 		bool raw_off = (raw == 1);
 		if (raw_off == st->raw_hook_last) {
@@ -1552,7 +919,7 @@ static void poll_hook_and_digits(struct h248_state *st, int64_t now)
 
 	/* Process queued DTMF digits from audio thread */
 	char d;
-	while ((d = dtmf_queue_pop(st)) != 0) {
+	while ((d = dtmf_queue_pop(&st->media)) != 0) {
 		if (!st->hook_off || st->call != CALL_DIALING)
 			continue;
 		LOGI("DTMF digit detected: '%c'", d);
@@ -1648,42 +1015,6 @@ static void tick_registration(struct h248_state *st, int64_t now)
 	}
 }
 
-static int bind_udp(const char *ip, uint16_t port, const char *ifname)
-{
-	int fd = socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0);
-	if (fd < 0)
-		return -1;
-
-	int one = 1;
-	(void)setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
-	if (ifname && ifname[0]) {
-		if (setsockopt(fd, SOL_SOCKET, SO_BINDTODEVICE,
-			       ifname, (socklen_t)(strlen(ifname) + 1)) != 0) {
-			LOGW("SO_BINDTODEVICE(%s) failed: %s (continuing with IP bind %s:%u)",
-			     ifname, strerror(errno), ip ? ip : "*", (unsigned)port);
-		}
-	}
-
-	struct sockaddr_in addr;
-	memset(&addr, 0, sizeof(addr));
-	addr.sin_family = AF_INET;
-	addr.sin_port = htons(port);
-	if (ip && ip[0] && strcmp(ip, "0.0.0.0") != 0) {
-		if (inet_pton(AF_INET, ip, &addr.sin_addr) != 1) {
-			close(fd);
-			return -1;
-		}
-	} else {
-		addr.sin_addr.s_addr = htonl(INADDR_ANY);
-	}
-
-	if (bind(fd, (const struct sockaddr *)&addr, sizeof(addr)) != 0) {
-		close(fd);
-		return -1;
-	}
-	return fd;
-}
-
 static void usage(const char *prog)
 {
 	fprintf(stderr,
@@ -1733,7 +1064,6 @@ int main(int argc, char **argv)
 	struct h248_state st;
 	memset(&st, 0, sizeof(st));
 	st.mgc_sock = -1;
-	st.rtp_sock = -1;
 	st.lock_fd = -1;
 
 	/* Defaults tuned for Chinese carrier H.248 FXS interop */
@@ -1878,15 +1208,9 @@ int main(int argc, char **argv)
 				 st.opt.local_ip, (unsigned)st.opt.local_port);
 	}
 
-	(void)ensure_dir_mode(FXS_RUN_DIR, 0700);
-
-	/* Exclusive flock on /dev/fxs0 lockfile to prevent concurrent daemons */
-	st.lock_fd = open(st.opt.lock_path, O_RDWR | O_CREAT | O_CLOEXEC, 0600);
-	if (st.lock_fd < 0 || flock(st.lock_fd, LOCK_EX | LOCK_NB) != 0) {
-		LOGE("Cannot acquire exclusive FXS lock %s (another daemon active?): %s",
-		     st.opt.lock_path, strerror(errno));
-		if (st.lock_fd >= 0)
-			close(st.lock_fd);
+	st.lock_fd = fxs_lock(st.opt.lock_path);
+	if (st.lock_fd < 0) {
+		LOGE("Cannot acquire exclusive FXS lock %s: %s", st.opt.lock_path, strerror(errno));
 		return 1;
 	}
 
@@ -1898,26 +1222,12 @@ int main(int argc, char **argv)
 		return 1;
 	}
 
-	st.rtp_sock = bind_udp(st.opt.local_ip, st.opt.rtp_port, st.opt.bind_ifname);
-	if (st.rtp_sock < 0) {
-		LOGE("Failed to bind RTP UDP %s:%u: %s",
-		     st.opt.local_ip, (unsigned)st.opt.rtp_port, strerror(errno));
+	if (fxs_media_start(&st.media, st.opt.fxs_dev, st.opt.fxs_sys, st.opt.local_ip,
+			    st.opt.rtp_port, st.opt.bind_ifname, st.opt.symmetric_rtp,
+			    st.opt.codec, st.opt.ac_profile) < 0) {
 		close(st.mgc_sock);
 		close(st.lock_fd);
 		return 1;
-	}
-
-	signal(SIGINT, on_sig);
-	signal(SIGTERM, on_sig);
-	signal(SIGPIPE, SIG_IGN);
-
-	pthread_mutex_init(&st.audio_lock, NULL);
-	{
-		pthread_condattr_t cattr;
-		pthread_condattr_init(&cattr);
-		pthread_condattr_setclock(&cattr, CLOCK_MONOTONIC);
-		pthread_cond_init(&st.audio_cond, &cattr);
-		pthread_condattr_destroy(&cattr);
 	}
 
 	st.start_ms = now_mono_ms();
@@ -1926,24 +1236,6 @@ int main(int argc, char **argv)
 	st.active_ver = st.opt.proto_ver;
 	st.next_tid = 1;
 	st.next_ctx_id = 1;
-	st.rtp_codec = st.opt.codec;
-
-	/* Take explicit control of SLIC hardware */
-	if (sysfs_write(&st, "auto_mode", "0") < 0)
-		LOGW("Could not set %s/auto_mode=0", st.opt.fxs_sys);
-	(void)sysfs_write(&st, "ac_profile",
-			  st.opt.ac_profile == FXS_AC_600R ? "600r" :
-			  st.opt.ac_profile == FXS_AC_RAW ? "raw" : "cn");
-	(void)sysfs_write(&st, "highpass", "1");
-	(void)sysfs_write(&st, "ring", "0");
-	(void)sysfs_write(&st, "tone", "off");
-	(void)sysfs_write(&st, "state", "standby");
-
-	if (pthread_create(&st.audio_tid, NULL, audio_thread_main, &st) != 0) {
-		LOGE("Failed to start audio thread: %s", strerror(errno));
-		goto cleanup;
-	}
-	st.audio_thread_started = true;
 
 	LOGI("fxs-h248d started: local=%s:%u mid=%s mgc=%s:%u term=%s rtp=%s:%u (%s)",
 	     st.opt.local_ip, (unsigned)st.opt.local_port, st.opt.mid,
@@ -2004,33 +1296,9 @@ int main(int argc, char **argv)
 	}
 
 	LOGI("Shutting down; restoring FXS standby + auto_mode=1");
-
-cleanup:
-	pthread_mutex_lock(&st.audio_lock);
-	st.audio_want = false;
-	st.rtp_active = false;
-	pthread_cond_signal(&st.audio_cond);
-	pthread_mutex_unlock(&st.audio_lock);
-
-	if (st.audio_thread_started)
-		pthread_join(st.audio_tid, NULL);
-
-	(void)sysfs_write(&st, "ring", "0");
-	(void)sysfs_write(&st, "tone", "off");
-	(void)sysfs_write(&st, "state", "standby");
-	(void)sysfs_write(&st, "auto_mode", "1");
-
+	fxs_media_stop(&st.media);
 	unlink(st.opt.status_path);
-	pthread_cond_destroy(&st.audio_cond);
-	pthread_mutex_destroy(&st.audio_lock);
-
-	if (st.rtp_sock >= 0)
-		close(st.rtp_sock);
-	if (st.mgc_sock >= 0)
-		close(st.mgc_sock);
-	if (st.lock_fd >= 0) {
-		(void)flock(st.lock_fd, LOCK_UN);
-		close(st.lock_fd);
-	}
+	close(st.mgc_sock);
+	close(st.lock_fd);
 	return 0;
 }

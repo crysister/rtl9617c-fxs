@@ -6,6 +6,7 @@ import { cursor } from 'uci';
 
 const SYS_DIR = '/sys/class/fxs/fxs0';
 const H248_STATUS_FILE = '/var/run/rtl9617c-fxs/h248_status.json';
+const SIP_STATUS_FILE = '/var/run/rtl9617c-fxs/sip_status.json';
 
 function read_text(path) {
 	let f = open(path, 'r');
@@ -53,6 +54,11 @@ function check_v90d_running() {
 
 function check_h248_running() {
 	let res = run_cmd('pidof fxs-h248d 2>/dev/null');
+	return (res.ok && length(res.output) > 0);
+}
+
+function check_sip_running() {
+	let res = run_cmd('pidof fxs-sipd 2>/dev/null');
 	return (res.ok && length(res.output) > 0);
 }
 
@@ -105,6 +111,17 @@ function get_v90d_live_json(port, bind_addr) {
 
 function get_h248_live_json() {
 	let raw = read_text(H248_STATUS_FILE);
+	if (!raw)
+		return null;
+	try {
+		return json(raw);
+	} catch (e) {
+		return null;
+	}
+}
+
+function get_sip_live_json() {
+	let raw = read_text(SIP_STATUS_FILE);
 	if (!raw)
 		return null;
 	try {
@@ -167,6 +184,44 @@ function read_h248_cfg() {
 	};
 }
 
+function read_sip_cfg() {
+	let u = cursor();
+	let sec = u.get_all('rtl9617c_sip', 'main') || {};
+	return {
+		enabled: sec.enabled || '0',
+		interface: sec.interface || 'voip',
+		local_ip: sec.local_ip || '',
+		local_port: sec.local_port || '5060',
+		server: sec.server || '',
+		server_port: sec.server_port || '5060',
+		p_preferred_identity: sec.p_preferred_identity || '0',
+		strict_port: sec.strict_port || '1',
+		telephone_event_pt: sec.telephone_event_pt || '0',
+		cid_format: sec.cid_format || 'sdmf',
+		immediate: sec.immediate || '',
+		user_agent: sec.user_agent || 'fxs-sipd/1.0',
+		backup_server_port: sec.backup_server_port || '5060',
+		backup_server: sec.backup_server || '',
+		outbound_proxy: sec.outbound_proxy || '',
+		outbound_proxy_port: sec.outbound_proxy_port || '5060',
+		domain: sec.domain || '',
+		username: sec.username || '',
+		auth_username: sec.auth_username || '',
+		/* Never return the password itself to the dashboard. */
+		password_set: !!(sec.password && length(sec.password) > 0),
+		expires: sec.expires || '3600',
+		rtp_port: sec.rtp_port || '9000',
+		codec: sec.codec || 'pcma',
+		ac_profile: sec.ac_profile || 'cn',
+		dial_tone: sec.dial_tone || 'dial',
+		digit_timeout: sec.digit_timeout || '4',
+		max_digits: sec.max_digits || '11',
+		keepalive: sec.keepalive || '180',
+		symmetric_rtp: sec.symmetric_rtp || '0',
+		verbose: sec.verbose || '0'
+	};
+}
+
 return {
 	'luci.rtl9617c-fxs': {
 		status: {
@@ -187,6 +242,11 @@ return {
 				let h248_running = h248_installed ? check_h248_running() : false;
 				let h248_cfg = h248_installed ? read_h248_cfg() : null;
 				let h248_live = h248_running ? get_h248_live_json() : null;
+
+				let sip_installed = (access('/usr/bin/fxs-sipd', 'x') === true);
+				let sip_running = sip_installed ? check_sip_running() : false;
+				let sip_cfg = sip_installed ? read_sip_cfg() : null;
+				let sip_live = sip_running ? get_sip_live_json() : null;
 
 				return {
 					present: present,
@@ -229,6 +289,12 @@ return {
 						running: h248_running,
 						config: h248_cfg,
 						live: h248_live
+					},
+					sip: {
+						installed: sip_installed,
+						running: sip_running,
+						config: sip_cfg,
+						live: sip_live
 					}
 				};
 			}
@@ -247,6 +313,8 @@ return {
 				if (stat(SYS_DIR) == null)
 					return { ok: false, error: 'FXS hardware not present' };
 
+				if (check_sip_running())
+					return { ok: false, error: 'Stop SIP before changing the line settings' };
 				let a = req.args || {};
 				let ok = true;
 				if (a.ac_profile && index(['600r', 'cn', 'raw'], a.ac_profile) >= 0)
@@ -275,6 +343,8 @@ return {
 					return { ok: false, output: 'Stop fxs-v90d before running hardware loopback self-test' };
 				if (check_h248_running())
 					return { ok: false, output: 'Stop fxs-h248d before running hardware loopback self-test' };
+				if (check_sip_running())
+					return { ok: false, output: 'Stop fxs-sipd before running hardware loopback self-test' };
 				return run_cmd('/usr/bin/fxs-bridge loopback 2>&1');
 			}
 		},
@@ -288,6 +358,8 @@ return {
 					return { ok: false, error: 'Invalid action' };
 				if (act !== 'stop' && check_h248_running())
 					return { ok: false, error: 'Stop H.248 voice service (fxs-h248d) before starting 56k dial-up' };
+				if (act !== 'stop' && check_sip_running())
+					return { ok: false, error: 'Stop SIP voice service (fxs-sipd) before starting 56k dial-up' };
 				return run_cmd(`/etc/init.d/rtl9617c-fxs-v90d ${act} 2>&1`);
 			}
 		},
@@ -301,7 +373,51 @@ return {
 					return { ok: false, error: 'Invalid action' };
 				if (act !== 'stop' && check_v90d_running())
 					return { ok: false, error: 'Stop 56k dial-up service (fxs-v90d) before starting H.248 voice' };
+				if (act !== 'stop' && check_sip_running())
+					return { ok: false, error: 'Stop SIP voice service (fxs-sipd) before starting H.248 voice' };
 				return run_cmd(`/etc/init.d/rtl9617c-fxs-h248 ${act} 2>&1`);
+			}
+		},
+		sip_save: {
+			args: { settings: {} },
+			call: function(req) {
+				let settings = req.args.settings;
+				let config = 'rtl9617c_sip';
+				let u = cursor();
+				if (type(settings) != 'object' || !u.get(config, 'main'))
+					return { ok: false, error: 'Missing SIP settings' };
+				if (settings.enabled == '1' && (check_h248_running() || check_v90d_running()))
+					return { ok: false, error: 'Release the FXS line before enabling SIP' };
+				let allowed = read_sip_cfg();
+				for (let key, value in settings) {
+					if ((key != 'password' && !(key in allowed)) || key == 'password_set' ||
+					    type(value) != 'string' || length(value) > 255 || match(value, /[\r\n]/))
+						return { ok: false, error: 'Invalid SIP option' };
+					if (key == 'password' && !length(value))
+						continue;
+					if (length(value)) {
+						if (!u.set(config, 'main', key, value))
+							return { ok: false, error: 'Failed to set SIP option' };
+					} else if (u.get(config, 'main', key) != null) {
+						u.delete(config, 'main', key);
+					}
+				}
+				return { ok: u.commit(config) };
+			}
+		},
+		sip_control: {
+			args: { action: 'restart' },
+			call: function(req) {
+				if (access('/etc/init.d/rtl9617c-fxs-sip', 'x') !== true)
+					return { ok: false, error: 'rtl9617c-fxs-sip not installed' };
+				let act = req.args.action || 'restart';
+				if (index(['start', 'stop', 'restart', 'reload'], act) < 0)
+					return { ok: false, error: 'Invalid action' };
+				if (act !== 'stop' && check_v90d_running())
+					return { ok: false, error: 'Stop 56k dial-up service (fxs-v90d) before starting SIP voice' };
+				if (act !== 'stop' && check_h248_running())
+					return { ok: false, error: 'Stop H.248 voice service (fxs-h248d) before starting SIP voice' };
+				return run_cmd(`/etc/init.d/rtl9617c-fxs-sip ${act} 2>&1`);
 			}
 		},
 		get_log: {
@@ -309,10 +425,12 @@ return {
 				let v90 = run_cmd('logread -e fxs-v90d 2>/dev/null | tail -n 60');
 				let ppp = run_cmd('tail -n 40 /var/run/rtl9617c-fxs/fxs-pppd.log 2>/dev/null');
 				let h248 = run_cmd('logread -e fxs-h248d 2>/dev/null | tail -n 80');
+				let sip = run_cmd('logread -e fxs-sipd 2>/dev/null | tail -n 80');
 				return {
 					v90d_log: v90.output || '',
 					pppd_log: ppp.output || '',
-					h248_log: h248.output || ''
+					h248_log: h248.output || '',
+					sip_log: sip.output || ''
 				};
 			}
 		}
