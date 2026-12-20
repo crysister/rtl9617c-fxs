@@ -353,8 +353,134 @@ static void parse_events_body(const char *buf, size_t len, struct megaco_cmd *cm
 	}
 }
 
+static int hex_nibble(char c)
+{
+	if (c >= '0' && c <= '9')
+		return c - '0';
+	if (c >= 'a' && c <= 'f')
+		return c - 'a' + 10;
+	if (c >= 'A' && c <= 'F')
+		return c - 'A' + 10;
+	return -1;
+}
+
+/* Decode ITU-T H.248.23 andisp/dwa{ddb=<hex>} Bellcore/ETSI SDMF (0x04) or
+ * MDMF (0x80) payload into ASCII caller digits.
+ * Returns true if a ddb= parameter was found (even when private/absent, so
+ * the caller does not fall back to scraping hex digits from quoted ddb). */
+static bool extract_cid_from_ddb(const char *buf, size_t len, char out[MEGACO_CID_MAX])
+{
+	for (size_t i = 0; i + 4 <= len; i++) {
+		if (!starts_with_icase(buf + i, len - i, "ddb"))
+			continue;
+		if (i > 0 && (isalnum((unsigned char)buf[i - 1]) || buf[i - 1] == '_'))
+			continue;
+
+		size_t p = skip_ws(buf, len, i + 3);
+		if (p >= len || buf[p] != '=')
+			continue;
+		p = skip_ws(buf, len, p + 1);
+
+		bool quoted = (p < len && buf[p] == '"');
+		if (quoted)
+			p++;
+		if (p + 2 <= len && buf[p] == '0' && (buf[p + 1] == 'x' || buf[p + 1] == 'X'))
+			p += 2;
+
+		uint8_t raw[128];
+		size_t nraw = 0;
+		bool hex_ok = true;
+		while (p < len) {
+			if (quoted && buf[p] == '"')
+				break;
+			if (!quoted && (is_ws(buf[p]) || buf[p] == ',' || buf[p] == '}'))
+				break;
+			if (quoted && is_ws(buf[p])) {
+				p++;
+				continue;
+			}
+			int hi = hex_nibble(buf[p]);
+			if (hi < 0 || p + 1 >= len) {
+				hex_ok = false;
+				break;
+			}
+			int lo = hex_nibble(buf[p + 1]);
+			if (lo < 0) {
+				hex_ok = false;
+				break;
+			}
+			if (nraw < sizeof(raw))
+				raw[nraw++] = (uint8_t)((hi << 4) | lo);
+			p += 2;
+		}
+		if (!hex_ok || nraw < 4)
+			return true;
+
+		uint8_t mtype = raw[0];
+		uint8_t mlen = raw[1];
+		const uint8_t *num = NULL;
+		size_t num_len = 0;
+
+		if (mtype == 0x04 && mlen >= 9 && (size_t)2 + mlen <= nraw) {
+			/* SDMF: 0x04 <len> <MMDDhhmm(8)> <digits...> [checksum] */
+			bool ts_ok = true;
+			for (size_t k = 2; k < 10; k++) {
+				if (raw[k] < '0' || raw[k] > '9') {
+					ts_ok = false;
+					break;
+				}
+			}
+			if (ts_ok) {
+				num = raw + 10;
+				num_len = (size_t)mlen - 8;
+			}
+		} else if (mtype == 0x80 && mlen >= 3 && (size_t)2 + mlen <= nraw) {
+			/* MDMF: 0x80 <len> { <ptype> <plen> <val...> }... [checksum] */
+			size_t body_end = (size_t)2 + mlen;
+			size_t off = 2;
+			while (off + 2 <= body_end) {
+				uint8_t ptype = raw[off];
+				uint8_t plen = raw[off + 1];
+				off += 2;
+				if (plen > body_end - off)
+					break;
+				if (ptype == 0x02) {
+					num = raw + off;
+					num_len = plen;
+					break;
+				}
+				off += plen;
+			}
+		}
+
+		if (num && num_len >= 1 && num_len <= 20 && num_len < MEGACO_CID_MAX) {
+			size_t dcnt = 0;
+			bool valid = true;
+			for (size_t k = 0; k < num_len; k++) {
+				if (num[k] >= '0' && num[k] <= '9') {
+					dcnt++;
+				} else if (k == 0 && num[k] == '+') {
+					/* optional leading '+' */
+				} else {
+					valid = false;
+					break;
+				}
+			}
+			if (valid && dcnt >= 1) {
+				memcpy(out, num, num_len);
+				out[num_len] = '\0';
+			}
+		}
+		return true;
+	}
+	return false;
+}
+
 static void extract_caller_id(const char *buf, size_t len, char out[MEGACO_CID_MAX])
 {
+	if (extract_cid_from_ddb(buf, len, out))
+		return;
+
 	/* Best-effort extraction of ASCII digits inside quoted string (e.g. dcli="13800138000" or dpar=...) */
 	for (size_t i = 0; i < len; i++) {
 		if (buf[i] == '"') {

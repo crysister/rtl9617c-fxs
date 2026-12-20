@@ -173,6 +173,7 @@ function read_h248_cfg() {
 		codec: sec.codec || 'pcma',
 		ac_profile: sec.ac_profile || 'cn',
 		dial_tone: sec.dial_tone || 'dial',
+		cid_format: sec.cid_format || 'mdmf',
 		proto_ver: sec.proto_ver || '2',
 		digit_timeout: sec.digit_timeout || '4',
 		max_digits: sec.max_digits || '11',

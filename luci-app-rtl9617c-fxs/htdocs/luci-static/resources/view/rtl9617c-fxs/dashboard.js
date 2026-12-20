@@ -220,6 +220,11 @@ return view.extend({
 			E('option', { value: 'jp_dial' }, _('Japan NTT (400 Hz)')),
 			E('option', { value: 'off' }, _('No Dial Tone'))
 		]);
+		var selH248Cid = E('select', {}, [
+			E('option', { value: 'mdmf' }, 'Bell 202 / MDMF'),
+			E('option', { value: 'sdmf' }, 'Bell 202 / SDMF'),
+			E('option', { value: 'off' }, _('Off'))
+		]);
 		var selH248Ver = E('select', {}, [
 			E('option', { value: '2' }, _('H.248 v2 (Recommended)')),
 			E('option', { value: '1' }, _('H.248 v1')),
@@ -233,6 +238,7 @@ return view.extend({
 		selH248Codec.value = h248Cfg.codec || 'pcma';
 		selH248Ac.value = h248Cfg.ac_profile || 'cn';
 		selH248Dial.value = h248Cfg.dial_tone || 'dial';
+		selH248Cid.value = h248Cfg.cid_format || 'mdmf';
 		selH248Ver.value = h248Cfg.proto_ver || '2';
 
 		var h248RegPill = E('span', { class: 'fx-pill' }, '-');
@@ -674,6 +680,7 @@ return view.extend({
 				E('div', { class: 'fx-field' }, [E('label', {}, _('G.711 Voice Codec')), selH248Codec]),
 				E('div', { class: 'fx-field' }, [E('label', {}, _('AC Impedance Profile')), selH248Ac]),
 				E('div', { class: 'fx-field' }, [E('label', {}, _('Dial Tone Region')), selH248Dial]),
+				E('div', { class: 'fx-field' }, [E('label', {}, _('Handset Caller ID')), selH248Cid]),
 				E('div', { class: 'fx-field' }, [E('label', {}, _('H.248 Protocol Version')), selH248Ver]),
 				E('div', { class: 'fx-field' }, [E('label', {}, _('Inter-Digit Timeout (s)')), inpH248DigTo]),
 				E('div', { class: 'fx-field' }, [E('label', {}, _('Max Dial Digits')), inpH248MaxDig]),
@@ -709,6 +716,7 @@ return view.extend({
 						uci.set('rtl9617c_h248', s, 'codec', selH248Codec.value);
 						uci.set('rtl9617c_h248', s, 'ac_profile', selH248Ac.value);
 						uci.set('rtl9617c_h248', s, 'dial_tone', selH248Dial.value);
+						uci.set('rtl9617c_h248', s, 'cid_format', selH248Cid.value);
 						uci.set('rtl9617c_h248', s, 'proto_ver', selH248Ver.value);
 						uci.set('rtl9617c_h248', s, 'digit_timeout', inpH248DigTo.value || '4');
 						uci.set('rtl9617c_h248', s, 'max_digits', inpH248MaxDig.value || '11');

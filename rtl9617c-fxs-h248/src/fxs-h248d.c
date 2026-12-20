@@ -71,6 +71,7 @@ struct h248_opts {
 	enum g711_codec codec;
 	int             ac_profile;
 	int             dial_tone;
+	char            cid_format[8]; /* mdmf | sdmf | off */
 	int             proto_ver;
 	int             digit_timeout_sec;
 	int             max_digits;
@@ -481,7 +482,10 @@ static void apply_signals(struct h248_state *st, const struct megaco_cmd *c)
 		if (!st->hook_off) {
 			st->call = CALL_RINGING;
 			fxs_set_tone(&st->media, FXS_TONE_OFF);
-			fxs_set_ring(&st->media, true);
+			if (st->caller_id[0])
+				fxs_ring_caller(&st->media, st->opt.cid_format, st->caller_id);
+			else
+				fxs_set_ring(&st->media, true);
 			LOGI("Incoming call ringing (caller_id=%s)",
 			     st->caller_id[0] ? st->caller_id : "unknown");
 		}
@@ -495,8 +499,10 @@ static void apply_signals(struct h248_state *st, const struct megaco_cmd *c)
 			fxs_set_tone(&st->media, FXS_TONE_RINGBACK);
 	} else if (c->signals_mask & MEGACO_SIG_BUSY) {
 		fxs_set_ring(&st->media, false);
-		if (st->hook_off)
+		if (st->hook_off) {
+			media_stop_rtp(&st->media);
 			fxs_set_tone(&st->media, FXS_TONE_BUSY);
+		}
 	}
 }
 
@@ -1034,6 +1040,7 @@ static void usage(const char *prog)
 		"  -c <codec>   Preferred G.711 codec: pcma (default) | pcmu\n"
 		"  -a <prof>    SLIC AC profile: cn (default) | 600r | raw\n"
 		"  -d <tone>    Dial tone: dial (default) | us_dial | jp_dial | off\n"
+		"  -C <fmt>     Bell 202 Type-I Caller ID format: mdmf (default) | sdmf | off\n"
 		"  -V <ver>     H.248 protocol version: 1 | 2 (default) | 3\n"
 		"  -t <sec>     Inter-digit timeout in seconds (1..15, default: 4)\n"
 		"  -m <digits>  Max dial digits before flush (1..32, default: 11)\n"
@@ -1077,6 +1084,7 @@ int main(int argc, char **argv)
 	st.opt.codec = G711_PCMA;
 	st.opt.ac_profile = FXS_AC_CN;
 	st.opt.dial_tone = FXS_TONE_DIAL;
+	snprintf(st.opt.cid_format, sizeof(st.opt.cid_format), "mdmf");
 	st.opt.proto_ver = 2;
 	st.opt.digit_timeout_sec = 4;
 	st.opt.max_digits = 11;
@@ -1090,7 +1098,7 @@ int main(int argc, char **argv)
 	snprintf(st.opt.lock_path, sizeof(st.opt.lock_path), "%s", FXS_LOCK_PATH);
 
 	int optc;
-	while ((optc = getopt(argc, argv, "L:i:P:M:p:B:b:I:F:T:E:R:c:a:d:V:t:m:k:nsHD:S:J:K:vh")) != -1) {
+	while ((optc = getopt(argc, argv, "L:i:P:M:p:B:b:I:F:T:E:R:c:a:d:C:V:t:m:k:nsHD:S:J:K:vh")) != -1) {
 		switch (optc) {
 		case 'L':
 			if (!megaco_valid_ipv4(optarg)) { LOGE("Invalid local IP: %s", optarg); return 2; }
@@ -1155,6 +1163,13 @@ int main(int argc, char **argv)
 			else if (strcmp(optarg, "jp_dial") == 0) st.opt.dial_tone = FXS_TONE_JP_DIAL;
 			else if (strcmp(optarg, "off") == 0) st.opt.dial_tone = FXS_TONE_OFF;
 			else { LOGE("Unknown dial tone: %s", optarg); return 2; }
+			break;
+		case 'C':
+			if (strcmp(optarg, "mdmf") != 0 && strcmp(optarg, "sdmf") != 0 &&
+			    strcmp(optarg, "off") != 0) {
+				LOGE("Unknown CID format: %s", optarg); return 2;
+			}
+			snprintf(st.opt.cid_format, sizeof(st.opt.cid_format), "%s", optarg);
 			break;
 		case 'V': {
 			int v = atoi(optarg);

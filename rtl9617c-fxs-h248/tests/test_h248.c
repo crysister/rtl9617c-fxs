@@ -370,6 +370,48 @@ static void test_megaco_parse_and_format(void)
 	n = megaco_fmt_reply_entries(buf, sizeof(buf), 2, "<10.0.0.1>:2944", 100, add_mf, 3);
 	CHECK(n > 0 && strstr(buf, "P=100{C=7{A=USER0010100,A=RTP/0{M{L{\r\n") != NULL);
 	CHECK(strstr(buf, "}}},C=-{MF=USER0010100}}") != NULL);
+
+	/* 12. ITU-T H.248.23 andisp/dwa{ddb=<hex>} Bellcore/ETSI SDMF & MDMF Caller ID */
+	/* ZTE AGCF SDMF: 04 13 + "12202044" + "13800138000" + trailing checksum 0E */
+	const char *ddb_sdmf =
+		"!/2 [10.0.0.4]:2944 T=800{C=5{MF=USER0010100{SG{andisp/dwa{ddb=0413313232303230343431333830303133383030300E}}}}}";
+	CHECK(megaco_parse(ddb_sdmf, strlen(ddb_sdmf), &m) == 0);
+	CHECK((m.cmds[0].signals_mask & MEGACO_SIG_RING) != 0);
+	CHECK(strcmp(m.cmds[0].caller_id, "13800138000") == 0);
+
+	/* SDMF where trailing checksum byte is ASCII '5' (0x35): mlen must exclude checksum */
+	const char *ddb_sdmf_chk_digit =
+		"!/2 [10.0.0.4]:2944 T=801{C=5{MF=USER0010100{SG{SL=1{al/ri,andisp/dwa{ddb=040f31323230323034343032313130303035}}}}}}";
+	CHECK(megaco_parse(ddb_sdmf_chk_digit, strlen(ddb_sdmf_chk_digit), &m) == 0);
+	CHECK((m.cmds[0].signals_mask & MEGACO_SIG_RING) != 0);
+	CHECK(strcmp(m.cmds[0].caller_id, "0211000") == 0);
+
+	/* MDMF (0x80): TLV 0x01 datetime (8B) + TLV 0x02 CLDN "02155550123" (11B) + checksum */
+	const char *ddb_mdmf =
+		"!/2 [10.0.0.4]:2944 T=802{C=5{MF=USER0010100{SG{andisp/dwa{ddb=\"801701083132323032303434020b3032313535353530313233aa\"}}}}}";
+	CHECK(megaco_parse(ddb_mdmf, strlen(ddb_mdmf), &m) == 0);
+	CHECK((m.cmds[0].signals_mask & MEGACO_SIG_RING) != 0);
+	CHECK(strcmp(m.cmds[0].caller_id, "02155550123") == 0);
+
+	/* Private/unavailable SDMF ('P' = 0x50) inside quotes must NOT leak hex digits as caller_id */
+	const char *ddb_priv =
+		"!/2 [10.0.0.4]:2944 T=803{C=5{MF=USER0010100{SG{andisp/dwa{ddb=\"0409313232303230343450\"}}}}}";
+	CHECK(megaco_parse(ddb_priv, strlen(ddb_priv), &m) == 0);
+	CHECK((m.cmds[0].signals_mask & MEGACO_SIG_RING) != 0);
+	CHECK(m.cmds[0].caller_id[0] == '\0');
+
+	/* Truncated / malformed ddb= must fail safely with empty caller_id */
+	const char *ddb_bad =
+		"!/2 [10.0.0.4]:2944 T=804{C=5{MF=USER0010100{SG{andisp/dwa{ddb=0413ZZZZ}}}}}";
+	CHECK(megaco_parse(ddb_bad, strlen(ddb_bad), &m) == 0);
+	CHECK((m.cmds[0].signals_mask & MEGACO_SIG_RING) != 0);
+	CHECK(m.cmds[0].caller_id[0] == '\0');
+
+	/* Busy tone cg/bt signal parsing */
+	const char *busy_cmd =
+		"!/2 [10.0.0.4]:2944 T=805{C=5{MF=USER0010100{SG{cg/bt}}}}";
+	CHECK(megaco_parse(busy_cmd, strlen(busy_cmd), &m) == 0);
+	CHECK(m.cmds[0].has_signals && (m.cmds[0].signals_mask & MEGACO_SIG_BUSY) != 0);
 }
 
 int main(void)

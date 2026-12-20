@@ -116,7 +116,7 @@ start_service() {
 
 	local enabled iface local_ip local_port mgc_ip mgc_port
 	local backup_mgc_ip backup_mgc_port mid mid_format term_id rtp_prefix rtp_port
-	local codec ac_profile dial_tone proto_ver digit_timeout max_digits keepalive
+	local codec ac_profile dial_tone cid_format proto_ver digit_timeout max_digits keepalive
 	local use_timestamp symmetric_rtp allow_handoff verbose
 
 	config_get_bool enabled main enabled 0
@@ -159,6 +159,7 @@ start_service() {
 	config_get codec main codec 'pcma'
 	config_get ac_profile main ac_profile 'cn'
 	config_get dial_tone main dial_tone 'dial'
+	config_get cid_format main cid_format 'mdmf'
 	config_get proto_ver main proto_ver '2'
 	config_get digit_timeout main digit_timeout '4'
 	config_get max_digits main max_digits '11'
@@ -209,6 +210,10 @@ start_service() {
 		dial|us_dial|jp_dial|off) ;;
 		*) dial_tone='dial' ;;
 	esac
+	case "$cid_format" in
+		mdmf|sdmf|off) ;;
+		*) cid_format='mdmf' ;;
+	esac
 	case "$proto_ver" in
 		1|2|3) ;;
 		*) proto_ver='2' ;;
@@ -237,7 +242,7 @@ start_service() {
 	[ -n "$mid" ] && procd_append_param command -I "$mid"
 	procd_append_param command -F "$mid_format"
 	procd_append_param command -T "$term_id" -E "$rtp_prefix" -R "$rtp_port"
-	procd_append_param command -c "$codec" -a "$ac_profile" -d "$dial_tone"
+	procd_append_param command -c "$codec" -a "$ac_profile" -d "$dial_tone" -C "$cid_format"
 	procd_append_param command -V "$proto_ver" -t "$digit_timeout" -m "$max_digits" -k "$keepalive"
 	[ "$use_timestamp" -eq 0 ] && procd_append_param command -n
 	[ "$symmetric_rtp" -eq 1 ] && procd_append_param command -s
