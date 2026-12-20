@@ -21,6 +21,7 @@ static unsigned sent, received, rejected;
 static bool strict_port = true;
 static bool verbose, symmetric, random_failed;
 static int profile = FXS_AC_CN, dial_tone = FXS_TONE_DIAL;
+static char cid_format[5] = "sdmf";
 static char ifname[32];
 static const char *status_path = FXS_RUN_DIR "/sip_status.json";
 
@@ -44,6 +45,9 @@ static bool configure(struct account *c, const char *key, const char *v)
 	STRING("server", c->server, "")
 	STRING("backup_server", c->backup_server, "")
 	STRING("user_agent", c->user_agent, "/+ ()")
+	if (!strcmp(key, "cid_format") && strcmp(v, "sdmf") && strcmp(v, "mdmf") && strcmp(v, "off"))
+		return false;
+	STRING("cid_format", cid_format, "")
 	if (!strcmp(key, "immediate") && v[strspn(v, "0123456789*|, ")])
 		return false;
 	STRING("immediate", c->immediate, "|, ")
@@ -381,8 +385,10 @@ static void sync_line(void)
 		return;
 	if (streaming && !active)
 		media_stop_rtp(&line);
-	if (state == RINGING || phone.state == RINGING)
-		fxs_set_ring(&line, phone.state == RINGING);
+	if (state != RINGING && phone.state == RINGING)
+		fxs_ring_caller(&line, cid_format, phone.caller);
+	else if (state == RINGING && phone.state != RINGING)
+		fxs_set_ring(&line, false);
 	if (offhook != phone.offhook)
 		dtmf_queue_clear(&line);
 	fxs_audio_want(&line, phone.offhook, phone.state == DIALING);
@@ -410,6 +416,7 @@ static void sync_line(void)
 static void run(void)
 {
 	int64_t next_hook = 0, next_status = 0;
+	enum line_state published = IDLE;
 	int last_hook = -1, stable = 0;
 	phone.now = now_mono_ms();
 	while (!g_stop) {
@@ -430,8 +437,9 @@ static void run(void)
 			next_hook = now + 20;
 		}
 		sync_line();
-		if (now >= next_status) {
+		if (now >= next_status || published != phone.state) {
 			write_status();
+			published = phone.state;
 			next_status = now + 1000;
 		}
 		struct pollfd pfd = { .fd = sock, .events = POLLIN };

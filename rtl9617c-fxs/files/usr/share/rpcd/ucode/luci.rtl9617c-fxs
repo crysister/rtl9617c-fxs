@@ -197,6 +197,7 @@ function read_sip_cfg() {
 		p_preferred_identity: sec.p_preferred_identity || '0',
 		strict_port: sec.strict_port || '1',
 		telephone_event_pt: sec.telephone_event_pt || '0',
+		cid_format: sec.cid_format || 'sdmf',
 		immediate: sec.immediate || '',
 		user_agent: sec.user_agent || 'fxs-sipd/1.0',
 		backup_server_port: sec.backup_server_port || '5060',

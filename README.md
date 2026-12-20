@@ -129,6 +129,10 @@ src-git rtl9617c https://github.com/crysister/rtl9617c-packages.git
 
 支持单账号 IPv4 UDP、Digest MD5、G.711 PCMA/PCMU、183 早媒体、主叫侧 100rel/PRACK 和对端发起的 re-INVITE/UPDATE。仅支持一条音频流。使用受信任的语音网络，不支持 TLS、SRTP、IMS AKA。Linux 主机运行 `make -C rtl9617c-fxs-sip/tests check` 可执行协议测试及本地 UDP 主备切换测试。
 
+**来电显示**可在 **SIP / IMS 语音 → 话机来电显示** 选择 `cid_format`。默认 `sdmf`，也可选 `mdmf` 或 `off`。支持 Bell 202 的话机会在第一声和第二声铃之间收到一次日期和号码。测试时请等到第二声铃再摘机。日期使用设备本地时间。
+
+来电优先使用可信信令对端 `P-Asserted-Identity` 中的 `tel:` 号码，其次是 SIP 号码，最后回退到 `From`。匿名或要求隐私的来电隐藏号码。LuCI 和状态文件的 `caller_id` 保留国际号码的 `+`，话机只接收数字，超过 20 位时仅振铃。关闭话机来显不影响 LuCI。
+
 ### 2. 启用 H.248 / MEGACO 运营商固话语音（可选）
 1. 在 LuCI 打开 **网络 → FXS 电话口与拨号 → H.248 / MEGACO 语音**，填写运营商语音逻辑接口（如 `voip` 或 `pon0.43`）、主 MGC/SBC IP 与物理端点 ID（默认 `USER0010100`），勾选启用并点击 **保存并应用**（或命令行配置）：
    ```sh

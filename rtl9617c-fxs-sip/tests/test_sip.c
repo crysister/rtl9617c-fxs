@@ -286,6 +286,60 @@ static void remote(const char *method, unsigned seq, const char *tag)
 	ua_receive(&u, msg);
 }
 
+static void test_caller_id(void)
+{
+	static const char asserted[] =
+		"P-Asserted-Identity: <tel:02155550123;phone-context=+86>,"
+		"<sip:+862155550123@ims.example>\r\n";
+	char msg[SIP_PACKET], number[64];
+	const char *from = strstr(invite_msg, "f: ");
+	const char *to = strstr(invite_msg, "t: <sip:");
+	CHECK(from && to);
+	if (!from || !to)
+		return;
+	snprintf(msg, sizeof(msg), "%.*sFrom: <tel:55551000;phone-context=+86>;tag=ftag1\r\n"
+		 "%sP-Called-Party-ID: <sip:3000@ims.example>\r\n%s",
+		 (int)(from - invite_msg), invite_msg, asserted, to);
+	setup();
+	ua_receive(&u, msg);
+	CHECK(u.state == RINGING && !strcmp(u.caller, "02155550123"));
+	CHECK(!strcmp(u.call.remote, "tel:55551000;phone-context=+86"));
+	ua_receive(&u, msg);
+	CHECK(u.calls == 1 && !strcmp(u.caller, "02155550123"));
+	remote("CANCEL", 7, "");
+	CHECK(u.state == IDLE && !*u.caller);
+
+	const char *fallback = "sip:1002@ims.example";
+	sip_caller_id("INVITE x SIP/2.0\r\nPrivacy: none\r\n"
+		      "P-Asserted-Identity: <sip:2001@ims.example>\r\n"
+		      "P-Asserted-Identity: <tel:(010)5555-0123;ext=57>\r\n\r\n",
+		      fallback, number, sizeof(number));
+	CHECK(!strcmp(number, "01055550123"));
+	sip_caller_id("INVITE x SIP/2.0\r\nP-Asserted-Identity: "
+		      "\"Caller\" <sip:+12025550123;user=phone@ims.example>\r\n\r\n",
+		      fallback, number, sizeof(number));
+	CHECK(!strcmp(number, "+12025550123"));
+	sip_caller_id("INVITE x SIP/2.0\r\nP-Asserted-Identity: <sip:agent42@ims.example>\r\n\r\n",
+		      fallback, number, sizeof(number));
+	CHECK(!strcmp(number, "1002"));
+	sip_caller_id("INVITE x SIP/2.0\r\n\r\n", "tel:010-55550123;phone-context=+86",
+		      number, sizeof(number));
+	CHECK(!strcmp(number, "01055550123"));
+	sip_caller_id("INVITE x SIP/2.0\r\n\r\n", "sip:192.0.2.10", number, sizeof(number));
+	CHECK(!number[0]);
+	sip_caller_id("INVITE x SIP/2.0\r\n\r\n", fallback, number, 4);
+	CHECK(!number[0]);
+	snprintf(msg, sizeof(msg), "INVITE x SIP/2.0\r\n%s\r\n", asserted);
+	sip_caller_id(msg, "sip:Anonymous@anonymous.invalid", number, sizeof(number));
+	CHECK(!number[0]);
+	sip_caller_id(msg, "sip:55550123@anonymous.invalid", number, sizeof(number));
+	CHECK(!number[0]);
+	snprintf(msg, sizeof(msg), "INVITE x SIP/2.0\r\n%sPrivacy: none\r\n"
+		 "privacy: header;id\r\n\r\n", asserted);
+	sip_caller_id(msg, fallback, number, sizeof(number));
+	CHECK(!number[0]);
+}
+
 static void test_incoming(void)
 {
 	setup();
@@ -303,6 +357,7 @@ static void test_incoming(void)
 	ua_receive(&u, invite_msg);
 	ua_hook(&u, true);
 	CHECK(u.state == ACTIVE && strstr(last, "m=audio 9000 RTP/AVP 8\r\n"));
+	CHECK(!strcmp(u.caller, "+8613900000000"));
 	CHECK(strstr(last, "Via: SIP/2.0/UDP ") && strstr(last, "Record-Route: "));
 	remote("ACK", 7, "wrong");
 	CHECK(u.answer.deadline);
@@ -312,6 +367,7 @@ static void test_incoming(void)
 	CHECK(u.state == ACTIVE && strstr(last, "481 "));
 	remote("BYE", 8, u.call.local_tag);
 	CHECK(u.state == BUSY && strstr(last, "200 OK"));
+	CHECK(!*u.caller);
 	ua_hook(&u, false);
 	CHECK(u.state == IDLE);
 	setup();
@@ -510,6 +566,7 @@ int main(void)
 	test_outgoing();
 	test_cancel();
 	test_incoming();
+	test_caller_id();
 	test_ims();
 	test_renegotiation();
 	test_profile_notify();

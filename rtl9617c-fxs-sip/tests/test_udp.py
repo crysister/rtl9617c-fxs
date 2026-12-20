@@ -30,6 +30,52 @@ def reply(sock, code, extra=""):
     return msg, src
 
 
+def check_incoming(caller, dest, work, status, call_id, private=False):
+    def send(method):
+        body = "v=0\r\nc=IN IP4 192.0.2.20\r\nm=audio 4000 RTP/AVP 8\r\n" if method == "INVITE" else ""
+        privacy = "Privacy: id\r\n" if private else ""
+        msg = (f"{method} sip:1001@ims.example SIP/2.0\r\n"
+               f"Via: SIP/2.0/UDP 127.0.0.1:{caller.getsockname()[1]};branch=z9hG4bK{call_id}\r\n"
+               "From: <tel:55551000;phone-context=+86>;tag=phone\r\n"
+               "To: <sip:1001@ims.example>\r\n"
+               "P-Asserted-Identity: <tel:02155550123;phone-context=+86>,"
+               "<sip:+862155550123@ims.example>\r\n"
+               f"{privacy}Call-ID: {call_id}\r\nCSeq: 2 {method}\r\n"
+               "Contact: <sip:caller@ims.example>\r\nContent-Type: application/sdp\r\n"
+               f"Content-Length: {len(body)}\r\n\r\n{body}")
+        caller.sendto(msg.encode(), dest)
+
+    def wait_state(state):
+        deadline = time.monotonic() + 3
+        while time.monotonic() < deadline:
+            live = json.loads(status.read_text())
+            if live["call_state"] == state:
+                return live
+            time.sleep(0.02)
+        raise AssertionError(live["call_state"])
+
+    send("INVITE")
+    assert caller.recv(8192).startswith(b"SIP/2.0 180 ")
+    assert wait_state("ringing")["caller_id"] == ("" if private else "02155550123")
+    cid = work / "ring_cid"
+    if private or not cid.exists():
+        assert (work / "ring").read_text() == "1"
+        assert not cid.exists() or not cid.read_text()
+    else:
+        fmt, stamp, digits = cid.read_text().split()
+        assert fmt == "sdmf" and len(stamp) == 8 and stamp.isdigit()
+        assert digits == "02155550123"
+        cid.write_text("")
+        send("INVITE")
+        assert caller.recv(8192).startswith(b"SIP/2.0 180 ")
+    send("CANCEL")
+    assert caller.recv(8192).startswith(b"SIP/2.0 200 ")
+    assert caller.recv(8192).startswith(b"SIP/2.0 487 ")
+    assert wait_state("idle")["caller_id"] == ""
+    assert (work / "ring").read_text() == "0"
+    assert not cid.exists() or not cid.read_text()
+
+
 def main(exe):
     with ExitStack() as stack:
         work = Path(stack.enter_context(tempfile.TemporaryDirectory()))
@@ -84,12 +130,16 @@ max_digits=14
             live = json.loads(status.read_text())
             assert live["registered"] and live["active_port"] == backup.getsockname()[1]
             assert "password" not in live
+            check_incoming(caller, dest, work, status, "legacy")
+            (work / "ring_cid").write_text("")
+            check_incoming(caller, dest, work, status, "display")
+            check_incoming(caller, dest, work, status, "hidden", private=True)
         finally:
             proc.terminate()
             proc.wait(timeout=4)
         assert proc.returncode == 0
         assert (work / "auto_mode").read_text().startswith("1")
-        print("SIP UDP failover and reply routing passed")
+        print("SIP UDP failover, reply routing and caller ID passed")
 
 
 if __name__ == "__main__":

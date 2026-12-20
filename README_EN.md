@@ -123,6 +123,10 @@ Set `strict_port=0` only if your trusted signalling peers use other source ports
 
 This single-account SIP/IPv4 UDP client supports Digest MD5, one G.711 audio stream, 183 early media, outbound 100rel/PRACK and incoming re-INVITE/UPDATE. Use a trusted voice network. TLS, SRTP and IMS AKA are unsupported. Run `make -C rtl9617c-fxs-sip/tests check` on Linux for protocol and UDP failover tests.
 
+For **handset caller ID**. Choose `sdmf` (default), `mdmf` or `off` with `cid_format`. Bell 202 handsets receive the device's local date, time and caller number once between the first two rings. Wait for the second ring before answering a test call.
+
+The display prefers a trusted peer's `P-Asserted-Identity` telephone URI, then a SIP identity, then `From`. Anonymous and privacy-restricted calls suppress the number. LuCI and the `caller_id` status field retain the international `+`. The handset receives only digits, with plain ringing for numbers longer than 20 digits. Turning off handset signalling leaves the LuCI display available.
+
 To enable H.248 / MEGACO voice after flashing:
 ```sh
 uci set rtl9617c_h248.main.interface='voip'

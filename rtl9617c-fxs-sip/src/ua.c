@@ -599,7 +599,7 @@ static void incoming_invite(struct ua *u, const struct message *m)
 	d->remote_seq = d->seq = m->seq;
 	d->incoming = true;
 	d->timeout = u->now + 90000;
-	(void)sip_uri_user(d->remote, u->caller, sizeof(u->caller));
+	sip_caller_id(m->raw, d->remote, u->caller, sizeof(u->caller));
 	u->state = RINGING;
 	u->calls++;
 }

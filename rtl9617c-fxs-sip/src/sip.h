@@ -65,6 +65,9 @@ int sip_header_uri(const char *value, char *out, size_t out_len);
 /* User part of a sip:/sips:/tel: URI ("+8621..." etc). 0 on success. */
 int sip_uri_user(const char *uri, char *out, size_t out_len);
 
+/* Presentation number for an INVITE from a trusted signalling peer. */
+void sip_caller_id(const char *msg, const char *from_uri, char *out, size_t size);
+
 /* Build a dialog route set from all Record-Route headers.
  * reverse=true for a UAC reading a response (RFC 3261 12.1.2),
  * reverse=false for a UAS reading a request (12.1.1).

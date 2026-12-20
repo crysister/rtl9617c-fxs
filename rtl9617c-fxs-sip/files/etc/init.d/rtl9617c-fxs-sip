@@ -138,7 +138,7 @@ start_service() {
 			outbound_proxy outbound_proxy_port strict_port user_agent \
 			p_preferred_identity telephone_event_pt immediate \
 			domain username auth_username password expires rtp_port codec ac_profile \
-			dial_tone digit_timeout max_digits keepalive symmetric_rtp verbose; do
+			dial_tone cid_format digit_timeout max_digits keepalive symmetric_rtp verbose; do
 			config_get value main "$key" ''
 			[ -n "$value" ] || continue
 			case "$value" in

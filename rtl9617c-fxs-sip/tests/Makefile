@@ -10,7 +10,9 @@ MEDIA := $(VOICE)/fxs_media.c $(VOICE)/g711.c $(VOICE)/dtmf.c
 check: integration
 	@tmpdir=$$(mktemp -d); trap 'rm -rf "$$tmpdir"' EXIT; \
 	$(CC) $(FLAGS) $(SANITIZERS) test_sip.c $(SIP) -o "$$tmpdir/test_sip" && \
-	"$$tmpdir/test_sip"
+	"$$tmpdir/test_sip" && \
+	$(CC) $(FLAGS) $(SANITIZERS) test_cid.c -lm -o "$$tmpdir/test_cid" && \
+	"$$tmpdir/test_cid"
 
 compile-check:
 	@tmpdir=$$(mktemp -d); trap 'rm -rf "$$tmpdir"' EXIT; \

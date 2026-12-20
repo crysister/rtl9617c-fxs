@@ -168,7 +168,7 @@ static int sysfs_write(const struct fxs_media *st, const char *attr, const char 
 		return -1;
 	ssize_t n = write(fd, val, strlen(val));
 	close(fd);
-	return (n >= 0) ? 0 : -1;
+	return n == (ssize_t)strlen(val) ? 0 : -1;
 }
 
 int sysfs_read_hook(const struct fxs_media *st)
@@ -215,7 +215,7 @@ void fxs_set_tone(struct fxs_media *st, int tone)
 		(void)sysfs_write(st, "tone", tone_to_sysfs(tone));
 }
 
-void fxs_set_ring(struct fxs_media *st, bool on)
+static void prepare_ring(struct fxs_media *st, bool on)
 {
 	pthread_mutex_lock(&st->audio_lock);
 	st->ring_active = on;
@@ -235,8 +235,34 @@ void fxs_set_ring(struct fxs_media *st, bool on)
 		}
 	}
 	pthread_mutex_unlock(&st->audio_lock);
+}
 
+void fxs_set_ring(struct fxs_media *st, bool on)
+{
+	prepare_ring(st, on);
 	(void)sysfs_write(st, "ring", on ? "1" : "0");
+}
+
+void fxs_ring_caller(struct fxs_media *st, const char *format, const char *caller)
+{
+	/* Analogue displays accept digits only. Preserve the country code. */
+	const char *digits = caller + (*caller == '+');
+	if (!*digits || !strcmp(format, "off") || strlen(digits) > 20 ||
+	    digits[strspn(digits, "0123456789")]) {
+		fxs_set_ring(st, true);
+		return;
+	}
+	prepare_ring(st, true);
+	time_t now = time(NULL);
+	struct tm local;
+	char stamp[9], value[40];
+	if (localtime_r(&now, &local) && strftime(stamp, sizeof(stamp), "%m%d%H%M", &local)) {
+		int n = snprintf(value, sizeof(value), "%s %s %s", format, stamp, digits);
+		if (n > 0 && (size_t)n < sizeof(value) && !sysfs_write(st, "ring_cid", value))
+			return;
+	}
+	LOGW("FXS caller ID unavailable, using plain ringing");
+	(void)sysfs_write(st, "ring", "1");
 }
 
 static void dtmf_queue_push(struct fxs_media *st, char digit)

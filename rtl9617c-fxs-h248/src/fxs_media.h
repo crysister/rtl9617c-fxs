@@ -114,6 +114,7 @@ void fxs_media_stop(struct fxs_media *st);
 int sysfs_read_hook(const struct fxs_media *st);
 void fxs_set_tone(struct fxs_media *st, int tone);
 void fxs_set_ring(struct fxs_media *st, bool on);
+void fxs_ring_caller(struct fxs_media *st, const char *format, const char *caller);
 bool fxs_audio_want(struct fxs_media *st, bool want, bool detect);
 void fxs_detect_digits(struct fxs_media *st, bool detect);
 char dtmf_queue_pop(struct fxs_media *st);

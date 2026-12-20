@@ -671,6 +671,94 @@ static bool route_cb(void *argp, const char *name, size_t name_len,
 	return false;
 }
 
+static bool private_cb(void *arg, const char *name, size_t n, const char *val, size_t len)
+{
+	/* Fail closed on combined, repeated or unknown privacy requests. */
+	if (header_name_match(name, n, "Privacy") &&
+	    (len != 4 || strncasecmp(val, "none", 4))) {
+		*(bool *)arg = true;
+		return true;
+	}
+	return false;
+}
+
+static bool anonymous_uri(const char *uri)
+{
+	const char *user = strchr(uri, ':');
+	if (!user)
+		return false;
+	user++;
+	size_t n = strcspn(user, "@;?");
+	const char *at = strchr(user, '@');
+	if (at && strcspn(at + 1, ":;?") == 17 && !strncasecmp(at + 1, "anonymous.invalid", 17))
+		return true;
+	return (n == 9 && !strncasecmp(user, "anonymous", n)) ||
+	       (n == 7 && !strncasecmp(user, "private", n)) ||
+	       (n == 10 && !strncasecmp(user, "restricted", n));
+}
+
+/* Drop visual separators and URI parameters, never extract digits from a
+ * display name, a host, or an arbitrary alphanumeric SIP account. */
+static bool phone_number(const char *uri, char *out, size_t size)
+{
+	bool tel = !strncasecmp(uri, "tel:", 4);
+	if (!tel && strncasecmp(uri, "sip:", 4) && strncasecmp(uri, "sips:", 5))
+		return false;
+	const char *p = strchr(uri, ':') + 1;
+	const char *at = strchr(p, '@');
+	if (tel ? at != NULL : (!at || !at[1]))
+		return false;
+	size_t n = 0;
+	if (*p == '+' && size > 1)
+		out[n++] = *p++;
+	size_t start = n;
+	for (; *p && *p != '@' && *p != ';' && *p != '?'; p++) {
+		if (strchr("().-", *p))
+			continue;
+		if (*p < '0' || *p > '9' || n + 1 >= size)
+			return false;
+		out[n++] = *p;
+	}
+	if (n == start)
+		return false;
+	out[n] = 0;
+	return true;
+}
+
+void sip_caller_id(const char *msg, const char *from_uri, char *out, size_t size)
+{
+	struct route_arg list = { .header = "P-Asserted-Identity" };
+	bool hidden = false;
+	char uri[SIP_HDR_MAX];
+	if (!size)
+		return;
+	*out = 0;
+	for_each_header(msg, private_cb, &hidden);
+	if (hidden || anonymous_uri(from_uri))
+		return;
+	/* IMS can supply both the local tel: number and a global sip: URI. */
+	for_each_header(msg, route_cb, &list);
+	if (list.overflow)
+		return;
+	char selected[SIP_HDR_MAX] = "", number[SIP_HDR_MAX];
+	bool have_tel = false;
+	for (int i = 0; i < list.count; i++) {
+		if (sip_header_uri(list.entries[i], uri, sizeof(uri)))
+			continue;
+		if (anonymous_uri(uri))
+			return;
+		bool tel = !strncasecmp(uri, "tel:", 4);
+		if (have_tel || (*selected && !tel) || !phone_number(uri, number, sizeof(number)))
+			continue;
+		strcpy(selected, number);
+		have_tel = tel;
+	}
+	if (!*selected && !phone_number(from_uri, selected, sizeof(selected)))
+		return;
+	if (strlen(selected) < size)
+		strcpy(out, selected);
+}
+
 static int routes(const char *msg, const char *name, char *out, size_t out_len, bool reverse)
 {
 	struct route_arg arg;

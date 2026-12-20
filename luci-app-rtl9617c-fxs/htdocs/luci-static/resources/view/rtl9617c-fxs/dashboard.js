@@ -288,6 +288,12 @@ return view.extend({
 		selSipCodec.value = sipCfg.codec || 'pcma';
 		selSipAc.value = sipCfg.ac_profile || 'cn';
 		selSipDial.value = sipCfg.dial_tone || 'dial';
+		var selSipCid = E('select', {}, [
+			E('option', { value: 'sdmf' }, 'Bell 202 / SDMF'),
+			E('option', { value: 'mdmf' }, 'Bell 202 / MDMF'),
+			E('option', { value: 'off' }, _('Off'))
+		]);
+		selSipCid.value = sipCfg.cid_format || 'sdmf';
 
 		var sipRegPill = E('span', { class: 'fx-pill' }, '-');
 		var sipCallPill = E('span', { class: 'fx-pill' }, '-');
@@ -815,6 +821,7 @@ return view.extend({
 				E('div', { class: 'fx-field' }, [E('label', {}, _('G.711 Voice Codec')), selSipCodec]),
 				E('div', { class: 'fx-field' }, [E('label', {}, _('AC Impedance Profile')), selSipAc]),
 				E('div', { class: 'fx-field' }, [E('label', {}, _('Dial Tone Region')), selSipDial]),
+				E('div', { class: 'fx-field' }, [E('label', {}, _('Handset Caller ID')), selSipCid]),
 				E('div', { class: 'fx-field' }, [E('label', {}, _('Inter-Digit Timeout (s)')), inpSipDigTo]),
 				E('div', { class: 'fx-field' }, [E('label', {}, _('Max Dial Digits')), inpSipMaxDig]),
 				E('div', { class: 'fx-field' }, [E('label', {}, _('OPTIONS Keepalive (s, 0=off)')), inpSipKa])
@@ -862,6 +869,7 @@ return view.extend({
 							codec: selSipCodec.value,
 							ac_profile: selSipAc.value,
 							dial_tone: selSipDial.value,
+							cid_format: selSipCid.value,
 							digit_timeout: inpSipDigTo.value || '4',
 							max_digits: inpSipMaxDig.value || '11',
 							keepalive: inpSipKa.value || '180',

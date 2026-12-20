@@ -25,6 +25,8 @@ config sip 'main'
 	option codec 'pcma'
 	option ac_profile 'cn'
 	option dial_tone 'dial'
+	# Type I Bell 202 caller ID between rings: sdmf, mdmf or off.
+	option cid_format 'sdmf'
 	option digit_timeout '4'
 	option max_digits '11'
 	option keepalive '180'
