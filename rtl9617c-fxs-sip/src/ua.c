@@ -347,6 +347,22 @@ static void invite_response(struct ua *u, const struct message *m)
 		return;
 	bool success = m->code < 300;
 	bool routed = success && target(m, d, true);
+	if (success && !routed) {
+		char contact[SIP_HDR_MAX];
+		/*
+		 * Some B2BUAs (e.g. EasyNVR) answer an INVITE with 200 OK but
+		 * omit Contact. The ACK and in-dialog requests still have to
+		 * reach the peer, so fall back to the remote URI as the dialog
+		 * target with an empty route set instead of tearing the
+		 * answered call down with 488.
+		 */
+		if (sip_header_get(m->raw, "Contact", contact, sizeof(contact)) &&
+		    !strncasecmp(d->remote, "sip:", 4)) {
+			strcpy(d->target, d->remote);
+			d->routes[0] = 0;
+			routed = true;
+		}
+	}
 	struct transaction ack = { .seq = d->seq };
 	if (success)
 		branch(u, ack.branch);
