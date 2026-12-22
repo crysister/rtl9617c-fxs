@@ -261,13 +261,32 @@ static bool media(struct ua *u, const struct message *m, struct sdp_media *out)
 		(!strcmp(out->ip, "0.0.0.0") && u->state == ACTIVE));
 }
 
-static bool target(const struct message *m, struct dialog *d, bool reverse)
+static bool target(const struct message *m, struct dialog *d, bool reverse,
+		   bool allow_missing_contact)
 {
 	char h[SIP_HDR_MAX];
-	return !sip_header_get(m->raw, "Contact", h, sizeof(h)) &&
-	       !sip_header_uri(h, d->target, sizeof(d->target)) &&
-	       !strncasecmp(d->target, "sip:", 4) && !strpbrk(d->target, " \t\r\n") &&
-	       sip_route_set(m->raw, d->routes, sizeof(d->routes), reverse) >= 0;
+	int rc = sip_header_get(m->raw, "Contact", h, sizeof(h));
+	if (rc == 0) {
+		if (sip_header_uri(h, d->target, sizeof(d->target)) ||
+		    strncasecmp(d->target, "sip:", 4) ||
+		    strpbrk(d->target, " \t\r\n"))
+			return false;
+	} else if (rc == -1 && allow_missing_contact) {
+		/*
+		 * Some B2BUAs (e.g. EasyNVR) answer an outgoing INVITE with
+		 * 200 OK + SDP but omit Contact. Fall back to the remote URI
+		 * only when Contact is truly absent (-1, not malformed or
+		 * oversized -2), while preserving any valid Record-Route set
+		 * per RFC 3261 §12.1.2 (fail closed on overflow).
+		 */
+		if (strncasecmp(d->remote, "sip:", 4) ||
+		    strpbrk(d->remote, " \t\r\n"))
+			return false;
+		strcpy(d->target, d->remote);
+	} else {
+		return false;
+	}
+	return sip_route_set(m->raw, d->routes, sizeof(d->routes), reverse) >= 0;
 }
 
 /* A reliable provisional response has its own sequence space (RFC 3262).
@@ -293,7 +312,7 @@ static void provisional(struct ua *u, const struct message *m)
 				return;
 			}
 			if ((d->rseq && (n != d->rseq + 1 || strcmp(d->early_tag, m->to_tag))) ||
-			    !target(m, d, true))
+			    !target(m, d, true, false))
 				return;
 			char extra[1200];
 			snprintf(extra, sizeof(extra), "%sRAck: %lu %u INVITE\r\n", d->routes, n, d->seq);
@@ -346,7 +365,7 @@ static void invite_response(struct ua *u, const struct message *m)
 	if (!m->to_tag[0])
 		return;
 	bool success = m->code < 300;
-	bool routed = success && target(m, d, true);
+	bool routed = success && target(m, d, true, true);
 	struct transaction ack = { .seq = d->seq };
 	if (success)
 		branch(u, ack.branch);
@@ -385,8 +404,10 @@ static void invite_response(struct ua *u, const struct message *m)
 	bool previous = d->early && !*m->body && !strcmp(d->early_tag, m->to_tag);
 	if (!routed || d->cancelling || (!previous && !media(u, m, &d->media))) {
 		/* A 2xx can race CANCEL. It still establishes a dialog. */
-		if (!routed)
+		if (!routed) {
 			strcpy(d->target, d->remote);
+			d->routes[0] = 0;
+		}
 		end_call(u, false);
 		finish(u, d->cancelling ? 0 : 488);
 		return;
@@ -583,7 +604,7 @@ static void incoming_invite(struct ua *u, const struct message *m)
 		reply(u, m, 404, "Not Found", NULL, "");
 		return;
 	}
-	if (sip_header_uri(m->from, d->remote, sizeof(d->remote)) || !target(m, d, false) ||
+	if (sip_header_uri(m->from, d->remote, sizeof(d->remote)) || !target(m, d, false, false) ||
 	    !media(u, m, &d->media)) {
 		reply(u, m, 488, "Not Acceptable Here", NULL, "");
 		return;

@@ -765,8 +765,11 @@ static int routes(const char *msg, const char *name, char *out, size_t out_len, 
 	memset(&arg, 0, sizeof(arg));
 	arg.header = name;
 	for_each_header(msg, route_cb, &arg);
-	if (arg.overflow)
+	if (arg.overflow) {
+		if (out_len > 0)
+			out[0] = '\0';
 		return -1;
+	}
 	size_t used = 0;
 	if (out_len > 0)
 		out[0] = '\0';
@@ -774,8 +777,11 @@ static int routes(const char *msg, const char *name, char *out, size_t out_len, 
 		int i = reverse ? (arg.count - 1 - idx) : idx;
 		int r = snprintf(out + used, out_len - used, "Route: %s\r\n",
 				 arg.entries[i]);
-		if (r < 0 || (size_t)r >= out_len - used)
+		if (r < 0 || (size_t)r >= out_len - used) {
+			if (out_len > 0)
+				out[0] = '\0';
 			return -1;
+		}
 		used += (size_t)r;
 	}
 	return (int)used;
