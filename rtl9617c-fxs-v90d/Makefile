@@ -21,13 +21,13 @@ $(eval $(call Download,libv90modem))
 define Package/rtl9617c-fxs-v90d
   SECTION:=net
   CATEGORY:=Network
-  TITLE:=Optional 56k V.92/V.90/V.34 retro dial-up PPP server for RTL9617C FXS
+  TITLE:=Optional 56k V.92/V.90/V.34 retro dial-up PPP server for Realtek Taurus FXS
   DEPENDS:=@TARGET_rtl9617c +kmod-rtl9617c-fxs +kmod-ppp +ppp
 endef
 
 define Package/rtl9617c-fxs-v90d/description
   Optional retro 56k dial-up answering server (fxs-v90d) powered by libv90modem
-  for RTL9617C native FXS ports (/dev/fxs0). Allows retro 56k/V.92/V.90/V.34
+  for Realtek Taurus (RTL9617C/9615C/9607DM) native FXS ports (/dev/fxs0). Allows retro 56k/V.92/V.90/V.34
   modems (Conexant CX93010, USR, Dreamcast, Win98/XP) plugged into the RJ11
   telephone jack to dial directly into the LAN via pppd + proxyarp, with a
   built-in low-latency Web Audio / WAV live dial-tone monitor (:8056).

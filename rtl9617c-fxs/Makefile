@@ -3,14 +3,14 @@ include $(INCLUDE_DIR)/kernel.mk
 
 PKG_NAME:=rtl9617c-fxs
 PKG_VERSION:=1.3.0
-PKG_RELEASE:=5
+PKG_RELEASE:=6
 PKG_LICENSE:=GPL-2.0-only
 
 include $(INCLUDE_DIR)/package.mk
 
 define KernelPackage/rtl9617c-fxs
   SUBMENU:=Sound Support
-  TITLE:=Realtek RTL9617C/9615C native ARM64 FXS/POTS & ALSA driver (Le964x/PEF31001/Si32192)
+  TITLE:=Realtek Taurus (RTL9617C/9615C/9607DM) native ARM64 FXS/POTS & ALSA driver (Le964x/PEF31001/Si32192)
   DEPENDS:=@TARGET_rtl9617c +kmod-sound-core
   FILES:=$(PKG_BUILD_DIR)/kmod/rtl9617c-fxs.ko
   AUTOLOAD:=$(call AutoLoad,65,rtl9617c-fxs)
@@ -31,7 +31,7 @@ endef
 define Package/rtl9617c-fxs-tools
   SECTION:=utils
   CATEGORY:=Utilities
-  TITLE:=CLI utilities and ubus backend for RTL9617C native FXS (/dev/fxs0)
+  TITLE:=CLI utilities and ubus backend for Realtek Taurus (RTL9617C/9615C/9607DM) native FXS (/dev/fxs0)
   DEPENDS:=@TARGET_rtl9617c +kmod-rtl9617c-fxs
 endef
 

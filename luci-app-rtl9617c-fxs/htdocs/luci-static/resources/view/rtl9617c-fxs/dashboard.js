@@ -1076,9 +1076,12 @@ return view.extend({
 
 		panelV90.appendChild(v90InstalledWrap);
 
+		var titleSpan = E('span', {}, _('%s FXS Telephony & Modem').format((st && st.soc) || 'RTL9617C'));
 		var hwSynced = false;
 		function updateUI(s) {
 			if (!s) return;
+			if (s.soc)
+				titleSpan.textContent = _('%s FXS Telephony & Modem').format(s.soc);
 			if (!s.present) {
 				badgeHw.className = 'fx-pill warn';
 				badgeHw.textContent = _('No FXS Hardware Detected');
@@ -1286,7 +1289,7 @@ return view.extend({
 			E('div', { class: 'fx-header' }, [
 				E('div', {}, [
 					E('h2', { class: 'fx-title' }, [
-						E('span', {}, _('RTL9617C FXS Telephony & Modem'))
+						titleSpan
 					]),
 					headerSub
 				]),

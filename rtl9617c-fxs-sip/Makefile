@@ -14,7 +14,7 @@ include $(INCLUDE_DIR)/package.mk
 define Package/rtl9617c-fxs-sip
   SECTION:=net
   CATEGORY:=Network
-  TITLE:=Lightweight SIP/UDP phone for RTL9617C FXS
+  TITLE:=Lightweight SIP/UDP phone for Realtek Taurus FXS
   DEPENDS:=@TARGET_rtl9617c +kmod-rtl9617c-fxs
 endef
 

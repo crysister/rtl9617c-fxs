@@ -17,6 +17,32 @@ function read_text(path) {
 	return s != null ? trim(s) : null;
 }
 
+let _soc_name_cache = null;
+
+function detect_soc_name() {
+	if (_soc_name_cache != null)
+		return _soc_name_cache;
+	let m = read_text('/sys/devices/soc0/machine');
+	if (m && m != '' && m != 'unknown') {
+		_soc_name_cache = m;
+		return _soc_name_cache;
+	}
+	let compat = read_text('/proc/device-tree/compatible') || '';
+	if (index(compat, 'rtl9615c') >= 0)
+		_soc_name_cache = 'RTL9615C';
+	else if (index(compat, 'rtl9607dm') >= 0)
+		_soc_name_cache = 'RTL9607DM';
+	else if (index(compat, 'rtl9607ds') >= 0)
+		_soc_name_cache = 'RTL9607DS';
+	else if (index(compat, 'rtl9607dq') >= 0)
+		_soc_name_cache = 'RTL9607DQ';
+	else if (index(compat, 'rtl9619') >= 0)
+		_soc_name_cache = 'RTL9619';
+	else
+		_soc_name_cache = 'RTL9617C';
+	return _soc_name_cache;
+}
+
 function write_text(path, val) {
 	let f = open(path, 'w');
 	if (!f)
@@ -250,6 +276,7 @@ return {
 				let sip_live = sip_running ? get_sip_live_json() : null;
 
 				return {
+					soc: detect_soc_name(),
 					present: present,
 					chrdev: (stat('/dev/fxs0') != null),
 					alsa: (st.alsa === '1'),

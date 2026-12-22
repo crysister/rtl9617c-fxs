@@ -10,13 +10,13 @@ include $(INCLUDE_DIR)/package.mk
 define Package/rtl9617c-fxs-h248
   SECTION:=net
   CATEGORY:=Network
-  TITLE:=Lightweight pure-C H.248/MEGACO voice gateway daemon for RTL9617C FXS
+  TITLE:=Lightweight pure-C H.248/MEGACO voice gateway daemon for Realtek Taurus FXS
   DEPENDS:=@TARGET_rtl9617c +kmod-rtl9617c-fxs
 endef
 
 define Package/rtl9617c-fxs-h248/description
   Lightweight pure-C11 H.248.1 / MEGACO (RFC 3525) Media Gateway daemon
-  (fxs-h248d) for Realtek RTL9617C native FXS/POTS ports (/dev/fxs0).
+  (fxs-h248d) for Realtek Taurus (RTL9617C/9615C/9607DM) native FXS/POTS ports (/dev/fxs0).
   Zero Python3 or heavy runtime dependencies; connects an analog handset on
   the RJ11 jack directly to carrier IMS/SBC voice gateways with in-process
   Goertzel DTMF detection, ITU-T G.711 PCMA/PCMU RTP bridging, primary/backup
