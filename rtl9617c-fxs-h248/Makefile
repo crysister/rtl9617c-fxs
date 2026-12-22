@@ -11,7 +11,7 @@ define Package/rtl9617c-fxs-h248
   SECTION:=net
   CATEGORY:=Network
   TITLE:=Lightweight pure-C H.248/MEGACO voice gateway daemon for Realtek Taurus FXS
-  DEPENDS:=@TARGET_rtl9617c +kmod-rtl9617c-fxs
+  DEPENDS:=@(TARGET_taurus||TARGET_rtl9617c) +kmod-rtl9617c-fxs
 endef
 
 define Package/rtl9617c-fxs-h248/description

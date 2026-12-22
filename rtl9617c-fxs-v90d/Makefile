@@ -22,7 +22,7 @@ define Package/rtl9617c-fxs-v90d
   SECTION:=net
   CATEGORY:=Network
   TITLE:=Optional 56k V.92/V.90/V.34 retro dial-up PPP server for Realtek Taurus FXS
-  DEPENDS:=@TARGET_rtl9617c +kmod-rtl9617c-fxs +kmod-ppp +ppp
+  DEPENDS:=@(TARGET_taurus||TARGET_rtl9617c) +kmod-rtl9617c-fxs +kmod-ppp +ppp
 endef
 
 define Package/rtl9617c-fxs-v90d/description

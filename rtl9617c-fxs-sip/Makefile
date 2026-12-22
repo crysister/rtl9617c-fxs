@@ -15,7 +15,7 @@ define Package/rtl9617c-fxs-sip
   SECTION:=net
   CATEGORY:=Network
   TITLE:=Lightweight SIP/UDP phone for Realtek Taurus FXS
-  DEPENDS:=@TARGET_rtl9617c +kmod-rtl9617c-fxs
+  DEPENDS:=@(TARGET_taurus||TARGET_rtl9617c) +kmod-rtl9617c-fxs
 endef
 
 define Package/rtl9617c-fxs-sip/description
